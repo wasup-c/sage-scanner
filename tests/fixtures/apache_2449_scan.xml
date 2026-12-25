@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<!-- A host running an unpatched UPSTREAM Apache build. The banner shows
+     "(Unix)" rather than a distro name, so there is no backport ambiguity
+     and matches should be CONFIRMED, not PROBABLE.
+
+     Contrast this with sample_scan.xml, where the same kind of service
+     carries an Ubuntu package marker. Together they are the clearest
+     demonstration of why confidence tiers exist. -->
+<nmaprun scanner="nmap" args="nmap -sT -sV -oX - 10.10.10.40" start="1790000200" version="7.95" xmloutputversion="1.05">
+  <host>
+    <status state="up" reason="conn-refused"/>
+    <address addr="10.10.10.40" addrtype="ipv4"/>
+    <ports>
+      <port protocol="tcp" portid="80">
+        <state state="open" reason="syn-ack"/>
+        <service name="http" product="Apache httpd" version="2.4.49" extrainfo="(Unix)" method="probed" conf="10">
+          <cpe>cpe:/a:apache:http_server:2.4.49</cpe>
+        </service>
+      </port>
+      <port protocol="tcp" portid="23">
+        <state state="open" reason="syn-ack"/>
+        <service name="telnet" product="Linux telnetd" method="probed" conf="10"/>
+      </port>
+    </ports>
+  </host>
+  <runstats><finished time="1790000210" exit="success"/></runstats>
+</nmaprun>
