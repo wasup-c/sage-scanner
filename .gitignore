@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Local vulnerability data mirrors (large, regenerable)
+data/*.json
+data/*.db
+data/*.tmp
+data/*.jsonl
+
+# Secrets — never commit
+.env
+
+# Real scans of your network reveal topology and software versions.
+# Commit sanitized fixtures to tests/fixtures/, never raw scans.
+scans/
