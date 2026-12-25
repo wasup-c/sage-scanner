@@ -1,0 +1,231 @@
+"""Local SQLite store for NVD and KEV data.
+
+WHY A LOCAL MIRROR INSTEAD OF CALLING NVD PER FINDING
+-----------------------------------------------------
+  * NVD rate-limits clients: roughly 5 requests per rolling 30 seconds
+    without an API key, 50 with one, and it asks for a delay between
+    requests regardless. A scan with a dozen findings would stall.
+  * Your lab bridge (vmbr1) has no internet access at all. Analysis has to
+    work offline, so the data has to already be here.
+  * Reproducibility: the same scan against the same snapshot always produces
+    identical findings. Tests and evaluation depend on that.
+  * A live demo never fails because a government website is slow.
+
+THIS IS THE ONLY MODULE THAT CONTAINS SQL
+-----------------------------------------
+Keeping it that way means there is exactly one place to audit for injection,
+and one place to change if the storage engine ever moves to PostgreSQL.
+
+Every query below uses ? placeholders, never f-strings or concatenation.
+That matters more than usual here: `vendor` and `product` are derived from
+service banners, which the scanned host controls. A test in test_db_nvd.py
+asserts that a vendor of `x' OR '1'='1` matches nothing.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Self
+
+from .kev import KEVCatalog
+from .models import CVSS, CPEMatchRule, CVERecord
+
+DEFAULT_DB_PATH = Path("data/sage.db")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS cves (
+    cve_id         TEXT PRIMARY KEY,
+    description    TEXT NOT NULL,
+    published      TEXT,
+    last_modified  TEXT,
+    cvss_version   TEXT,
+    cvss_score     REAL,
+    cvss_severity  TEXT,
+    cvss_vector    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS cpe_rules (
+    id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+    cve_id                   TEXT NOT NULL REFERENCES cves(cve_id) ON DELETE CASCADE,
+    part                     TEXT NOT NULL,
+    vendor                   TEXT NOT NULL,
+    product                  TEXT NOT NULL,
+    version                  TEXT NOT NULL,
+    version_start_including  TEXT,
+    version_start_excluding  TEXT,
+    version_end_including    TEXT,
+    version_end_excluding    TEXT,
+    conditional              INTEGER NOT NULL DEFAULT 0
+);
+
+-- The matcher's only query is "all rules for this vendor+product", so that
+-- is the index. Without it, every lookup is a full table scan over tens of
+-- thousands of rows.
+CREATE INDEX IF NOT EXISTS idx_rules_product ON cpe_rules(vendor, product);
+
+CREATE TABLE IF NOT EXISTS kev (
+    cve_id           TEXT PRIMARY KEY,
+    name             TEXT,
+    date_added       TEXT,
+    required_action  TEXT,
+    ransomware_use   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key    TEXT PRIMARY KEY,
+    value  TEXT
+);
+"""
+
+
+class VulnStore:
+    def __init__(self, path: str | Path = DEFAULT_DB_PATH):
+        # ":memory:" gives a throwaway database that never touches disk.
+        # Every test uses it, which is why the suite is fast and leaves no files.
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(path))
+        # Rows become dict-like, so queries read r["cve_id"] not r[0].
+        self.conn.row_factory = sqlite3.Row
+        # SQLite disables foreign keys by default, per connection.
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------ writes
+
+    def upsert_cve(self, record: CVERecord, rules: Iterable[CPEMatchRule]) -> None:
+        """Insert or replace one CVE and ALL of its rules.
+
+        Rules are replaced wholesale rather than merged, and that is a
+        deliberate correctness choice. NVD narrows or widens affected ranges
+        when it re-analyzes a CVE. Merging old rules with new ones would keep
+        stale claims alive forever and silently produce false positives.
+
+        The CVE row and its rules change inside one transaction (the `with`
+        block), so a crash mid-write can never leave a CVE with half its rules.
+        """
+        c = record.cvss
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO cves VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(cve_id) DO UPDATE SET
+                     description=excluded.description, published=excluded.published,
+                     last_modified=excluded.last_modified, cvss_version=excluded.cvss_version,
+                     cvss_score=excluded.cvss_score, cvss_severity=excluded.cvss_severity,
+                     cvss_vector=excluded.cvss_vector""",
+                (
+                    record.cve_id, record.description, record.published, record.last_modified,
+                    c.version if c else None, c.score if c else None,
+                    c.severity if c else None, c.vector if c else None,
+                ),
+            )
+            self.conn.execute("DELETE FROM cpe_rules WHERE cve_id = ?", (record.cve_id,))
+            self.conn.executemany(
+                """INSERT INTO cpe_rules (cve_id, part, vendor, product, version,
+                     version_start_including, version_start_excluding,
+                     version_end_including, version_end_excluding, conditional)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        r.cve_id, r.part, r.vendor, r.product, r.version,
+                        r.version_start_including, r.version_start_excluding,
+                        r.version_end_including, r.version_end_excluding, int(r.conditional),
+                    )
+                    for r in rules
+                ],
+            )
+
+    def load_kev(self, catalog: KEVCatalog) -> int:
+        """Replace the KEV table with a freshly downloaded catalog."""
+        with self.conn:
+            self.conn.execute("DELETE FROM kev")
+            self.conn.executemany(
+                "INSERT INTO kev VALUES (?, ?, ?, ?, ?)",
+                [
+                    (e.cve_id, e.name, e.date_added, e.required_action, e.ransomware_use)
+                    for e in catalog.entries()
+                ],
+            )
+        self.set_meta("kev_loaded_at", _now())
+        return len(catalog)
+
+    def set_meta(self, key: str, value: str) -> None:
+        """Bookkeeping: when KEV was loaded, when each product was synced.
+
+        analysis.py uses this to tell the user "no data for this product yet"
+        instead of silently reporting zero CVEs.
+        """
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+
+    # ------------------------------------------------------------------- reads
+
+    def get_meta(self, key: str) -> str | None:
+        row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def rules_for(self, vendor: str, product: str) -> list[CPEMatchRule]:
+        """Every affected-version rule for one product. The matcher's only query.
+
+        vendor and product come from scan data, so they are parameterized.
+        Lowercased because CPE names are case-insensitive by spec but stored
+        lowercase by cpe.py.
+        """
+        rows = self.conn.execute(
+            "SELECT * FROM cpe_rules WHERE vendor = ? AND product = ?",
+            (vendor.lower(), product.lower()),
+        ).fetchall()
+        return [
+            CPEMatchRule(
+                cve_id=r["cve_id"], part=r["part"], vendor=r["vendor"], product=r["product"],
+                version=r["version"],
+                version_start_including=r["version_start_including"],
+                version_start_excluding=r["version_start_excluding"],
+                version_end_including=r["version_end_including"],
+                version_end_excluding=r["version_end_excluding"],
+                conditional=bool(r["conditional"]),
+            )
+            for r in rows
+        ]
+
+    def get_cve(self, cve_id: str) -> CVERecord | None:
+        r = self.conn.execute("SELECT * FROM cves WHERE cve_id = ?", (cve_id,)).fetchone()
+        if r is None:
+            return None
+        cvss = None
+        if r["cvss_score"] is not None:
+            cvss = CVSS(r["cvss_version"], r["cvss_score"], r["cvss_severity"], r["cvss_vector"])
+        return CVERecord(r["cve_id"], r["description"], r["published"], r["last_modified"], cvss)
+
+    def in_kev(self, cve_id: str) -> bool:
+        row = self.conn.execute("SELECT 1 FROM kev WHERE cve_id = ?", (cve_id,)).fetchone()
+        return row is not None
+
+    def counts(self) -> dict[str, int]:
+        """Row counts per table, for `sage db-status`."""
+        # The f-string is safe ONLY because the table names come from this
+        # fixed tuple and never from input. SQL placeholders cannot be used
+        # for table or column names -- only for values.
+        return {
+            table: self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in ("cves", "cpe_rules", "kev")
+        }
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")

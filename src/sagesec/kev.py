@@ -60,6 +60,10 @@ class KEVCatalog:
     def __len__(self) -> int:
         return len(self._entries)
 
+    def entries(self) -> list[KEVEntry]:
+        """All entries, for bulk-loading into the database (db.load_kev)."""
+        return list(self._entries.values())
+
     def is_known_exploited(self, cve_id: str) -> bool:
         return cve_id.upper() in self._entries
 
