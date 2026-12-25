@@ -164,7 +164,18 @@ def test_client_gives_up_after_max_retries():
         list(client.iter_pages({}))
 
 
-def test_client_without_key_uses_slower_delay():
+def test_client_without_key_uses_slower_delay(monkeypatch):
+    """NVD allows ~5 requests/30s without a key and ~50 with one, so a
+    keyless client must wait longer between requests.
+
+    monkeypatch.delenv is required, not decorative. NVDClient falls back to
+    os.environ["NVD_API_KEY"] when no key is passed, so on a machine where
+    the developer has exported a real key this test would silently compare
+    two keyed clients and fail. A test whose result depends on the shell it
+    runs in is worse than no test.
+    """
+    monkeypatch.delenv("NVD_API_KEY", raising=False)
+
     assert NVDClient(api_key=None, fetch=FakeFetch([])).delay > \
            NVDClient(api_key="k", fetch=FakeFetch([])).delay
 

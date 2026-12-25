@@ -21,6 +21,26 @@ from sagesec.nvd import ingest_response
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
+@pytest.fixture(autouse=True)
+def no_real_api_key(monkeypatch):
+    """Hide NVD_API_KEY from every test in the suite.
+
+    autouse=True means this runs for every test automatically, with no
+    opt-in. Two reasons it is worth having:
+
+    1. Test results must not depend on the developer's shell. A suite that
+       passes on your machine and fails in CI (or the reverse) because of an
+       exported variable is worse than no suite.
+    2. Defence in depth. Every NVDClient test injects a fake fetch, so no
+       real request can escape -- but if a future test forgets, this ensures
+       it cannot do so using your real credentials.
+
+    monkeypatch undoes the change after each test, so your shell is
+    unaffected.
+    """
+    monkeypatch.delenv("NVD_API_KEY", raising=False)
+
+
 @pytest.fixture
 def store():
     """A VulnStore preloaded with the sample NVD and KEV data.
