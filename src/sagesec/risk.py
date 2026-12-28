@@ -118,6 +118,10 @@ def _is(matches: list[CVEMatch]) -> str:
     return "is" if len(matches) == 1 else "are"
 
 
+def _it(matches: list[CVEMatch]) -> str:
+    return "it" if len(matches) == 1 else "them"
+
+
 # --- the rules ------------------------------------------------------------
 # Each takes a RuleContext and returns an explanation, or None if it does not
 # apply. The explanation is written for a human: it ends up in CLI output and
@@ -128,7 +132,7 @@ def _kev_trusted(ctx: RuleContext) -> str | None:
     hits = ctx.matches_where(TRUSTED_TIERS, kev=True)
     if hits:
         return (f"{_ids(hits)} {_is(hits)} in CISA's Known Exploited Vulnerabilities catalog: "
-                f"attackers are actively exploiting it in the wild.")
+                f"attackers are actively exploiting {_it(hits)} in the wild.")
     return None
 
 

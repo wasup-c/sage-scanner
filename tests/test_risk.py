@@ -35,6 +35,20 @@ def test_kev_beats_everything():
     assert "actively exploiting" in r.primary_rule.explanation
 
 
+def test_kev_explanation_agrees_in_number():
+    """Surfaced by a real scan: four KEV CVEs read "are ... exploiting it".
+    The explanation goes to a learner and into the AI prompt, so it has to
+    be well formed."""
+    one = assess(finding(), [match(kev=True, cve="CVE-2021-41773")])
+    many = assess(finding(), [match(kev=True, cve="CVE-2021-41773"),
+                              match(kev=True, cve="CVE-2021-42013")])
+
+    assert "is in CISA" in one.primary_rule.explanation
+    assert "exploiting it in the wild" in one.primary_rule.explanation
+    assert "are in CISA" in many.primary_rule.explanation
+    assert "exploiting them in the wild" in many.primary_rule.explanation
+
+
 def test_probable_critical_is_capped_at_high():
     """A finding that may already be patched via a distro backport must not
     outrank a confirmed one in someone's queue."""
