@@ -1,0 +1,158 @@
+"""CLI tests.
+
+main() takes argv as a parameter rather than reading sys.argv, which is what
+makes it testable without spawning a subprocess. capsys is a built-in pytest
+fixture that captures stdout and stderr.
+"""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+from sagesec.cli import main
+from sagesec.db import VulnStore
+from sagesec.kev import KEVCatalog
+from sagesec.nvd import ingest_response
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def seeded_db(tmp_path):
+    """A real on-disk database in pytest's temp dir, so --db can point at it.
+
+    tmp_path is per-test and cleaned up automatically; nothing touches
+    data/sage.db.
+    """
+    path = tmp_path / "test.db"
+    with VulnStore(path) as s:
+        ingest_response(s, json.loads((FIXTURES / "nvd_sample.json").read_text()))
+        s.load_kev(KEVCatalog.from_file(FIXTURES / "kev_sample.json"))
+    return str(path)
+
+
+def test_analyze_text_output(tmp_path, capsys):
+    rc = main(["--db", seeded_db(tmp_path), "analyze",
+               str(FIXTURES / "apache_2449_scan.xml")])
+    out = capsys.readouterr().out
+
+    assert rc == 0
+    assert "CRITICAL" in out
+    assert "R-KEV" in out
+    assert "CVE-2021-41773" in out
+    assert "confirmed" in out          # the tier is visible, not buried
+
+
+def test_analyze_shows_tier_and_reason(tmp_path, capsys):
+    main(["--db", seeded_db(tmp_path), "analyze", str(FIXTURES / "sample_scan.xml")])
+    out = capsys.readouterr().out
+
+    assert "probable" in out
+    assert "backported fix" in out     # the WHY, not just the label
+    assert "[ubuntu package]" in out
+
+
+def test_analyze_json_output(tmp_path, capsys):
+    main(["--db", seeded_db(tmp_path), "analyze",
+          str(FIXTURES / "sample_scan.xml"), "--json"])
+    data = json.loads(capsys.readouterr().out)
+
+    assert {item["finding"]["port"] for item in data} == {22, 80, 3306}
+    # The full schema is present, which is what lets a future frontend be a
+    # consumer of this tool rather than a rewrite of it.
+    ssh = next(i for i in data if i["finding"]["port"] == 22)
+    assert ssh["risk"]["level"] == "high"
+    assert ssh["matches"][0]["tier"] == "probable"
+
+
+def test_analyze_notes_reach_the_user(tmp_path, capsys):
+    main(["--db", seeded_db(tmp_path), "analyze", str(FIXTURES / "sample_scan.xml")])
+    assert "note:" in capsys.readouterr().out
+
+
+def test_db_status(tmp_path, capsys):
+    main(["--db", seeded_db(tmp_path), "db-status"])
+    out = capsys.readouterr().out
+
+    assert "cves" in out and "kev" in out
+
+
+def test_profiles_lists_all(capsys):
+    main(["profiles"])
+    out = capsys.readouterr().out
+
+    assert "quick" in out and "service" in out and "os" in out
+    assert "needs raw sockets" in out
+
+
+def test_parse_json_is_schema_shaped(capsys):
+    main(["parse", str(FIXTURES / "sample_scan.xml"), "--json"])
+    data = json.loads(capsys.readouterr().out)
+
+    assert data["schema_version"]
+    assert data["hosts"][0]["address"] == "10.10.10.30"
+
+
+# --- failure paths --------------------------------------------------------
+
+def test_out_of_scope_scan_fails_cleanly(capsys):
+    """A user error gets a one-line message and exit 1, not a stack trace."""
+    rc = main(["scan", "8.8.8.8"])
+
+    assert rc == 1
+    assert "outside the allowed scan scope" in capsys.readouterr().err
+
+
+def test_missing_file_fails_cleanly(capsys):
+    rc = main(["parse", "/nonexistent/scan.xml"])
+
+    assert rc == 1
+    assert "error:" in capsys.readouterr().err
+
+
+def test_broken_pipe_exits_cleanly(tmp_path, monkeypatch):
+    """`sage analyze --json | head -40` is normal shell usage, not an error.
+
+    head exits after 40 lines, the kernel sends SIGPIPE, and the next write
+    raises BrokenPipeError. Without handling, the user sees a traceback even
+    though the command did exactly what was asked.
+
+    141 is 128 + SIGPIPE(13), the shell convention for dying to a signal.
+    grep, jq and nmap all exit the same way under the same conditions.
+    """
+    class ClosedPipe:
+        def write(self, *_):
+            raise BrokenPipeError(32, "Broken pipe")
+
+        def flush(self):
+            pass
+
+        def fileno(self):
+            # The handler dup2s onto this, so it must be a real descriptor.
+            return os.open(os.devnull, os.O_WRONLY)
+
+    monkeypatch.setattr(sys, "stdout", ClosedPipe())
+    rc = main(["--db", seeded_db(tmp_path), "analyze",
+               str(FIXTURES / "sample_scan.xml"), "--json"])
+
+    assert rc == 141
+
+
+def test_nvd_sync_rejects_malformed_product(capsys):
+    rc = main(["nvd-sync", "--product", "notavalidformat"])
+
+    assert rc == 1
+    assert "vendor:product" in capsys.readouterr().err
+
+
+def test_nvd_sync_with_no_targets_fails(tmp_path, capsys):
+    """A scan where nothing resolves should say so rather than silently
+    doing nothing."""
+    xml = tmp_path / "empty.xml"
+    xml.write_text('<?xml version="1.0"?><nmaprun scanner="nmap" version="7.95">'
+                   '<host><status state="up"/><address addr="10.10.10.1" addrtype="ipv4"/>'
+                   '<ports></ports></host></nmaprun>')
+    rc = main(["nvd-sync", "--from-scan", str(xml)])
+
+    assert rc == 1
+    assert "no identifiable products" in capsys.readouterr().err
