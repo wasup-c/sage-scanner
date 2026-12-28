@@ -12,7 +12,7 @@ correct -- and then rewritten anyway.
     sage nvd-sync --from-scan FILE              fetch CVEs for products in a scan
     sage nvd-sync --product VENDOR:PRODUCT      fetch CVEs for one product
     sage db-status                              what the local database holds
-    sage analyze FILE [--json]                  full pipeline on saved Nmap XML
+    sage analyze FILE [--explain] [--json]      full pipeline on saved Nmap XML
 
 --json emits the complete finding schema. That is what makes a future web
 frontend a consumer of this tool rather than a rewrite of it.
@@ -25,6 +25,8 @@ import json
 import logging
 import os
 import sys
+from dataclasses import asdict
+from pathlib import Path
 
 from . import __version__
 from .analysis import analyze_scan, summarize
@@ -35,6 +37,10 @@ from .models import FindingAnalysis, ScanResult
 from .nvd import NVDClient, NVDError, sync_product
 from .parser import NmapParseError, parse_nmap_xml_file
 from .scanner import PROFILES, ScanError, TargetNotAllowedError, run_scan
+
+# Every explanation attempt is appended here. This file is the project's
+# hallucination dataset.
+DEFAULT_METRICS_PATH = Path("data/explanation_metrics.jsonl")
 
 # ---------------------------------------------------------------- printing
 
@@ -62,7 +68,7 @@ def _emit_scan(result: ScanResult, as_json: bool) -> None:
         _print_scan(result)
 
 
-def _print_analysis(a: FindingAnalysis) -> None:
+def _print_analysis(a: FindingAnalysis, explanation=None) -> None:
     """One finding, laid out so the confidence tier and the fired rules are
     impossible to miss. Those are what make this tool different, so they are
     not buried."""
@@ -89,6 +95,18 @@ def _print_analysis(a: FindingAnalysis) -> None:
     for note in a.notes:
         print(f"  note: {note}")
 
+    if explanation is not None:
+        # The source is always shown. A user must be able to tell a model's
+        # prose from our deterministic template.
+        tag = "AI explanation" if explanation.source == "llm" else "Explanation (fallback)"
+        print(f"  --- {tag} ---")
+        print(f"  {explanation.summary}")
+        print(f"  Why it matters: {explanation.why_it_matters}")
+        print(f"  Confidence: {explanation.confidence_note}")
+        print(f"  Risk: {explanation.risk_explanation}")
+        for step in explanation.remediation:
+            print(f"   - {step}")
+
 
 # ---------------------------------------------------------------- commands
 
@@ -97,8 +115,24 @@ def cmd_analyze(args) -> int:
     with VulnStore(args.db) as store:
         analyses = analyze_scan(result, store)
 
+    explanations: list = [None] * len(analyses)
+    if args.explain:
+        # Imported lazily: the LLM layer is an optional dependency, and the
+        # rest of this command must work without it installed.
+        from .llm import LLMUnavailableError, explain, provider_from_env
+        try:
+            provider = provider_from_env()
+        except LLMUnavailableError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        explanations = [explain(a, provider, metrics_path=DEFAULT_METRICS_PATH)
+                        for a in analyses]
+
     if args.json:
-        print(json.dumps([a.to_dict() for a in analyses], indent=2))
+        out = [{"analysis": a.to_dict(),
+                "explanation": asdict(e) if e is not None else None}
+               for a, e in zip(analyses, explanations, strict=True)]
+        print(json.dumps(out, indent=2))
         return 0
 
     if not analyses:
@@ -109,8 +143,8 @@ def cmd_analyze(args) -> int:
         counts = ", ".join(f"{k}={v}" for k, v in s.counts.items() if v)
         print(f"Host {s.address}: {s.open_ports} open, highest risk "
               f"{s.highest_risk.value.upper()} ({counts})")
-    for a in analyses:
-        _print_analysis(a)
+    for a, e in zip(analyses, explanations, strict=True):
+        _print_analysis(a, e)
     return 0
 
 
@@ -185,6 +219,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("analyze", help="run the full pipeline on saved Nmap XML")
     p.add_argument("file")
+    p.add_argument("--explain", action="store_true",
+                   help="add AI explanations (requires: pip install -e '.[llm]')")
     p.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)

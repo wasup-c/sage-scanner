@@ -53,16 +53,30 @@ def test_analyze_shows_tier_and_reason(tmp_path, capsys):
 
 
 def test_analyze_json_output(tmp_path, capsys):
+    """The envelope is {"analysis": ..., "explanation": ...} whether or not
+    --explain was passed. One stable shape beats two: a consumer can always
+    read item["analysis"]["risk"]["level"] without checking flags."""
     main(["--db", seeded_db(tmp_path), "analyze",
           str(FIXTURES / "sample_scan.xml"), "--json"])
     data = json.loads(capsys.readouterr().out)
 
-    assert {item["finding"]["port"] for item in data} == {22, 80, 3306}
-    # The full schema is present, which is what lets a future frontend be a
-    # consumer of this tool rather than a rewrite of it.
-    ssh = next(i for i in data if i["finding"]["port"] == 22)
+    assert {item["analysis"]["finding"]["port"] for item in data} == {22, 80, 3306}
+    assert all(item["explanation"] is None for item in data)   # no --explain
+
+    ssh = next(i for i in data if i["analysis"]["finding"]["port"] == 22)["analysis"]
     assert ssh["risk"]["level"] == "high"
     assert ssh["matches"][0]["tier"] == "probable"
+    assert ssh["identity"]["distro"] == "ubuntu"
+
+
+def test_analyze_explain_without_sdk_fails_cleanly(tmp_path, capsys, monkeypatch):
+    """--explain with no provider configured is a config error, not a crash."""
+    monkeypatch.setenv("SAGE_LLM_PROVIDER", "nonexistent")
+    rc = main(["--db", seeded_db(tmp_path), "analyze",
+               str(FIXTURES / "sample_scan.xml"), "--explain"])
+
+    assert rc == 1
+    assert "error:" in capsys.readouterr().err
 
 
 def test_analyze_notes_reach_the_user(tmp_path, capsys):
