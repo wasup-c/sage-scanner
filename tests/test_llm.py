@@ -13,10 +13,13 @@ No network. No API key. No cost.
 """
 
 import json
+import urllib.error
 from pathlib import Path
 
+import pytest
+
 from sagesec.analysis import analyze_scan
-from sagesec.llm import FakeProvider, explain
+from sagesec.llm import FakeProvider, LLMUnavailableError, OllamaProvider, explain
 from sagesec.llm.prompts import SYSTEM_PROMPT, build_messages
 from sagesec.parser import parse_nmap_xml_file
 
@@ -193,3 +196,87 @@ def test_fallback_is_complete_without_a_model(store):
     assert all([result.summary, result.why_it_matters,
                 result.confidence_note, result.risk_explanation])
     assert result.remediation and result.references
+
+
+# --- the provider seam ----------------------------------------------------
+# These prove the architecture claim: a second provider plugs in without
+# touching prompts.py, explainer.py, the validator or the pipeline.
+
+
+class FakeOllama:
+    """Stands in for a local Ollama server. Records requests, serves canned
+    replies, or raises to simulate the server being down."""
+
+    def __init__(self, reply="{}", error=None):
+        self.reply, self.error = reply, error
+        self.urls, self.payloads = [], []
+
+    def __call__(self, url, body):
+        self.urls.append(url)
+        self.payloads.append(json.loads(body))
+        if self.error:
+            raise self.error
+        return {"message": {"role": "assistant", "content": self.reply}}
+
+
+def test_ollama_sends_same_system_user_split():
+    """The prompt isolation in prompts.py is provider-independent. Whatever
+    model answers, instructions stay in `system` and scan data in `user`."""
+    fake = FakeOllama(reply='{"ok": true}')
+    p = OllamaProvider(model="llama3.1:8b", fetch=fake)
+
+    p.complete("SYSTEM RULES", "DATA BLOCK")
+
+    payload = fake.payloads[0]
+    assert fake.urls[0] == "http://localhost:11434/api/chat"
+    assert payload["messages"][0] == {"role": "system", "content": "SYSTEM RULES"}
+    assert payload["messages"][1] == {"role": "user", "content": "DATA BLOCK"}
+    assert payload["options"]["temperature"] == 0     # repeatable, like the cloud path
+    assert payload["stream"] is False
+
+
+def test_ollama_requests_json_mode_by_default():
+    """Small models fail "respond with only JSON" often. Ollama can enforce
+    it at sampling time, which makes the local path usable."""
+    fake = FakeOllama()
+    OllamaProvider(fetch=fake).complete("s", "u")
+    assert fake.payloads[0]["format"] == "json"
+
+    fake2 = FakeOllama()
+    OllamaProvider(fetch=fake2, force_json=False).complete("s", "u")
+    assert "format" not in fake2.payloads[0]
+
+
+def test_ollama_server_down_is_a_config_error():
+    """Not a crash. The CLI turns LLMUnavailableError into one line."""
+    fake = FakeOllama(error=urllib.error.URLError("Connection refused"))
+    with pytest.raises(LLMUnavailableError, match="ollama serve"):
+        OllamaProvider(fetch=fake).complete("s", "u")
+
+
+def test_ollama_missing_model_says_how_to_fix_it():
+    fake = FakeOllama(error=urllib.error.HTTPError("u", 404, "Not Found", {}, None))
+    with pytest.raises(LLMUnavailableError, match="ollama pull"):
+        OllamaProvider(model="mistral:7b", fetch=fake).complete("s", "u")
+
+
+def test_ollama_output_goes_through_the_same_validator(store):
+    """THE point of the seam. A local model that fabricates a CVE is caught
+    by exactly the same check as a cloud one -- explainer.py never learns
+    which provider answered."""
+    hallucinating = FakeOllama(reply=good_response(cve="CVE-2099-00001"))
+    provider = OllamaProvider(fetch=hallucinating)
+
+    result = explain(ssh_analysis(store), provider, max_attempts=1)
+
+    assert result.source == "fallback"
+    assert result.attempts[0]["provider"] == "ollama"
+    assert result.attempts[0]["fabricated"] == 1
+
+
+def test_ollama_valid_output_is_accepted(store):
+    provider = OllamaProvider(fetch=FakeOllama(reply=good_response()))
+    result = explain(ssh_analysis(store), provider)
+
+    assert result.source == "llm"
+    assert result.attempts[0]["provider"] == "ollama"

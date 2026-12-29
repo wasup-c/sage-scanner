@@ -23,9 +23,12 @@ whole design principle says it must not be.
 
 from __future__ import annotations
 
+import json
 import os
+import urllib.error
+import urllib.request
 from collections.abc import Callable
-from typing import Protocol
+from typing import Any, Protocol
 
 
 class LLMProvider(Protocol):
@@ -93,6 +96,93 @@ class AnthropicProvider:
         return "".join(block.text for block in response.content if block.type == "text")
 
 
+class OllamaProvider:
+    """A model running locally via Ollama. No API key, no cost, no network.
+
+    WHY THIS CLASS EXISTS
+    ---------------------
+    Three practical reasons and one architectural one:
+
+      * Free. A portfolio project you poke at for months should not meter.
+      * Your lab bridge has no internet, so a cloud API cannot work there.
+      * Scan data never leaves your machine (OWASP LLM06).
+      * It proves the seam. Until a second provider exists, "swappable" is a
+        claim; afterwards it is a demonstrated fact.
+
+    HONEST TRADEOFF
+    ---------------
+    A 7-8B local model follows "respond with only JSON" less reliably than a
+    frontier model. For this project that is a feature: the validator will
+    actually reject things, the fallback path will actually run, and
+    explanation_metrics.jsonl will contain real failures. A hallucination
+    metric that never fires proves nothing.
+
+    Uses urllib from the standard library, so unlike AnthropicProvider this
+    provider needs no extra install at all.
+
+    Setup:
+        brew install ollama        (or: curl -fsSL https://ollama.com/install.sh | sh)
+        ollama serve               (runs in the background)
+        ollama pull llama3.1:8b
+        export SAGE_LLM_PROVIDER=ollama
+    """
+
+    name = "ollama"
+    DEFAULT_HOST = "http://localhost:11434"
+    DEFAULT_MODEL = "llama3.1:8b"
+
+    def __init__(self, model: str | None = None, host: str | None = None,
+                 force_json: bool = True, timeout: int = 120,
+                 fetch: Callable[[str, bytes], dict[str, Any]] | None = None):
+        self.model = model or os.environ.get("SAGE_OLLAMA_MODEL", self.DEFAULT_MODEL)
+        self.host = (host or os.environ.get("SAGE_OLLAMA_HOST", self.DEFAULT_HOST)).rstrip("/")
+        # Ollama can constrain output to valid JSON at the sampling level.
+        # On by default because small models otherwise fail the parse check
+        # constantly. Set force_json=False to watch the fallback path run.
+        self.force_json = force_json
+        self.timeout = timeout
+        self._fetch = fetch or self._post
+
+    def _post(self, url: str, body: bytes) -> dict[str, Any]:
+        req = urllib.request.Request(
+            url, data=body, headers={"Content-Type": "application/json"}
+        )
+        # Local host by construction; not a user-supplied URL.
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def complete(self, system: str, user: str) -> str:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            # Same system/user split as the cloud provider. The isolation in
+            # prompts.py is provider-independent by design.
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "stream": False,
+            "options": {"temperature": 0},
+        }
+        if self.force_json:
+            payload["format"] = "json"
+
+        try:
+            data = self._fetch(f"{self.host}/api/chat", json.dumps(payload).encode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise LLMUnavailableError(
+                    f"Ollama has no model named {self.model!r}; run: ollama pull {self.model}"
+                ) from exc
+            raise LLMUnavailableError(f"Ollama returned HTTP {exc.code}") from exc
+        except urllib.error.URLError as exc:
+            raise LLMUnavailableError(
+                f"could not reach Ollama at {self.host} ({exc.reason}); "
+                f"is `ollama serve` running?"
+            ) from exc
+
+        return data.get("message", {}).get("content", "")
+
+
 class FakeProvider:
     """Scripted responses for tests and offline demos.
 
@@ -123,4 +213,8 @@ def provider_from_env() -> LLMProvider:
     choice = os.environ.get("SAGE_LLM_PROVIDER", "anthropic").lower()
     if choice == "anthropic":
         return AnthropicProvider()
-    raise LLMUnavailableError(f"unknown SAGE_LLM_PROVIDER {choice!r}")
+    if choice == "ollama":
+        return OllamaProvider()
+    raise LLMUnavailableError(
+        f"unknown SAGE_LLM_PROVIDER {choice!r}; expected 'anthropic' or 'ollama'"
+    )

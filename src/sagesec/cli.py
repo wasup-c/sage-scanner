@@ -122,11 +122,17 @@ def cmd_analyze(args) -> int:
         from .llm import LLMUnavailableError, explain, provider_from_env
         try:
             provider = provider_from_env()
+            # The call is inside the guard too, not just construction.
+            # AnthropicProvider fails fast in __init__ (no key), but
+            # OllamaProvider builds fine and only discovers a stopped server
+            # on the first request. Both are configuration problems, so both
+            # get one line and exit 1 -- not the fallback template, which is
+            # for a model that answered badly, and not a traceback.
+            explanations = [explain(a, provider, metrics_path=DEFAULT_METRICS_PATH)
+                            for a in analyses]
         except LLMUnavailableError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
-        explanations = [explain(a, provider, metrics_path=DEFAULT_METRICS_PATH)
-                        for a in analyses]
 
     if args.json:
         out = [{"analysis": a.to_dict(),

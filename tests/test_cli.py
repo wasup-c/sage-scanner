@@ -152,6 +152,21 @@ def test_broken_pipe_exits_cleanly(tmp_path, monkeypatch):
     assert rc == 141
 
 
+def test_explain_with_unreachable_provider_fails_cleanly(tmp_path, capsys, monkeypatch):
+    """A stopped Ollama server is a config problem, not a model failure.
+
+    It must NOT fall back to the template (which would imply the model
+    answered and was rejected) and must NOT raise. One line, exit 1.
+    """
+    monkeypatch.setenv("SAGE_LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("SAGE_OLLAMA_HOST", "http://127.0.0.1:1")   # nothing listens
+    rc = main(["--db", seeded_db(tmp_path), "analyze",
+               str(FIXTURES / "sample_scan.xml"), "--explain"])
+
+    assert rc == 1
+    assert "ollama serve" in capsys.readouterr().err
+
+
 def test_nvd_sync_rejects_malformed_product(capsys):
     rc = main(["nvd-sync", "--product", "notavalidformat"])
 

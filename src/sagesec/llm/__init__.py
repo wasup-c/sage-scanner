@@ -14,6 +14,7 @@ from .providers import (
     FakeProvider,
     LLMProvider,
     LLMUnavailableError,
+    OllamaProvider,
     provider_from_env,
 )
 
@@ -24,6 +25,7 @@ __all__ = [
     "FakeProvider",
     "LLMProvider",
     "LLMUnavailableError",
+    "OllamaProvider",
     "explain",
     "provider_from_env",
 ]
