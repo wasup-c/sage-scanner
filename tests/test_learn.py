@@ -30,6 +30,26 @@ def scripted(answers):
     return lambda prompt: next(it)
 
 
+def answering(levels, pick="1", bad=()):
+    """An ask() that answers every multiple choice with `pick` and takes risk
+    levels from `levels` in order.
+
+    Question sets are adaptive by design, so a fixed list of answers breaks
+    whenever a question is added. This reads the prompt instead, which keeps
+    session tests stable while still exercising the real flow. `bad` is a
+    list of invalid inputs to feed first, for the re-ask tests.
+    """
+    pending = list(bad)
+    it = iter(levels)
+
+    def _ask(prompt):
+        if pending:
+            return pending.pop(0)
+        return next(it) if "risk level" in prompt.lower() else pick
+
+    return _ask
+
+
 def load(store, xml="sample_scan.xml"):
     return analyze_scan(parse_nmap_xml_file(FIXTURES / xml), store)
 
@@ -218,6 +238,24 @@ def test_kev_question_distractor_separates_kev_from_cvss(store):
     assert "independent" in cvss_option.feedback
 
 
+def test_cvss_question_separates_severity_from_activity(store):
+    """The lesson that matters: CVSS rates the flaw, KEV records activity.
+    Confusing them is why people patch a 9.8 nobody uses before a 5.0 that
+    is in every exploit kit."""
+    from sagesec.questions import cvss_question
+    q = cvss_question(by_port(store)[22])
+
+    assert "CVSS score of 9.8" in q.prompt
+    assert "damage" in q.answer.text
+    assert "KEV catalog is for" in q.answer.feedback
+    assert q.once_per_session is True
+
+
+def test_cvss_question_skipped_without_scores(store):
+    from sagesec.questions import cvss_question
+    assert cvss_question(by_port(store)[3306]) is None
+
+
 def test_kev_question_skipped_without_a_kev_match(store):
     assert kev_question(by_port(store)[22]) is None
     assert kev_question(by_port(store)[3306]) is None
@@ -245,8 +283,18 @@ def test_questions_adapt_to_the_finding(store):
     ports = by_port(store)
 
     assert [q.teaches for q in questions_for(ports[22])] == [
-        "service vocabulary", "distro backporting (the PROBABLE tier)",
+        "service vocabulary",
+        "distro backporting (the PROBABLE tier)",
+        "CVSS: severity of the flaw, not evidence of attack",
         "turning a finding into an action",
+    ]
+    # Concepts already covered drop out; per-finding questions remain.
+    repeat = questions_for(ports[22], already_taught={
+        "distro backporting (the PROBABLE tier)",
+        "CVSS: severity of the flaw, not evidence of attack",
+    })
+    assert [q.teaches for q in repeat] == [
+        "service vocabulary", "turning a finding into an action",
     ]
     # The KEV question only appears where there is a KEV match to explain.
     apache = by_port(store, "apache_2449_scan.xml")[80]
@@ -264,25 +312,34 @@ def test_questions_adapt_to_the_finding(store):
 def test_session_scores_questions_and_risk(store):
     """Answer 1 to every multiple choice (correct, since shuffle is off),
     then the risk levels: 22 is high, 80 is high, 3306 is medium."""
-    answers = ["1", "1", "1", "high",
-               "1", "1", "1", "medium",
-               "1", "1", "info"]
     shown = []
-    result = run_session(load(store), ask=scripted(answers), show=shown.append,
-                         shuffle=NO_SHUFFLE)
+    result = run_session(load(store), ask=answering(["high", "medium", "info"]),
+                         show=shown.append, shuffle=NO_SHUFFLE)
 
     assert (result.total, result.exact, result.close) == (3, 1, 1)
-    assert result.questions_right == result.questions_asked == 8
+    assert result.questions_right == result.questions_asked
     assert result.question_percent == 100
 
 
-def test_wrong_answers_show_the_right_one(store):
-    answers = ["2", "2", "2", "high",
-               "1", "1", "1", "high",
-               "1", "1", "medium"]
+def test_concepts_are_taught_once_per_session(store):
+    """A fifteen-port scan must not ask "what does CVSS measure?" fifteen
+    times. Concept questions fire once; service and action questions vary
+    per finding, so they keep coming."""
     shown = []
-    run_session(load(store), ask=scripted(answers), show=shown.append,
-                shuffle=NO_SHUFFLE)
+    run_session(load(store), ask=answering(["high", "high", "medium"]),
+                show=shown.append, shuffle=NO_SHUFFLE)
+    text = "\n".join(shown)
+
+    assert text.count("What does that number actually measure?") <= 1
+    assert text.count("usually shortened to KEV") <= 1
+    # Per-finding questions still appear for every port.
+    assert text.count("What would you do first?") == 3
+
+
+def test_wrong_answers_show_the_right_one(store):
+    shown = []
+    run_session(load(store), ask=answering(["high", "high", "medium"], pick="2"),
+                show=shown.append, shuffle=NO_SHUFFLE)
     text = "\n".join(shown)
 
     assert "Not quite." in text
@@ -290,12 +347,11 @@ def test_wrong_answers_show_the_right_one(store):
 
 
 def test_invalid_input_is_re_asked(store):
-    answers = ["banana", "1", "1", "1", "hgih", "high",
-               "1", "1", "1", "high",
-               "1", "1", "medium"]
+    """A typo must not end the session or silently record an answer the
+    learner did not intend."""
     shown = []
-    run_session(load(store), ask=scripted(answers), show=shown.append,
-                shuffle=NO_SHUFFLE)
+    run_session(load(store), show=shown.append, shuffle=NO_SHUFFLE,
+                ask=answering(["hgih", "high", "high", "medium"], bad=["banana"]))
     text = "\n".join(shown)
 
     assert "Please enter a number from 1 to 4." in text
@@ -305,18 +361,16 @@ def test_invalid_input_is_re_asked(store):
 def test_limit_caps_the_session(store):
     """A real domain controller scan has fifteen open ports. Sixty questions
     in one sitting is attrition, not practice."""
-    answers = ["1", "1", "1", "high"]
-    result = run_session(load(store), ask=scripted(answers), show=lambda _: None,
+    result = run_session(load(store), ask=answering(["high"]), show=lambda _: None,
                          shuffle=NO_SHUFFLE, limit=1)
 
     assert result.total == 1
 
 
 def test_reveal_shows_reasoning_not_just_a_verdict(store):
-    answers = ["1", "1", "1", "high", "1", "1", "1", "high", "1", "1", "medium"]
     shown = []
-    run_session(load(store), ask=scripted(answers), show=shown.append,
-                shuffle=NO_SHUFFLE)
+    run_session(load(store), ask=answering(["high", "high", "medium"]),
+                show=shown.append, shuffle=NO_SHUFFLE)
     text = "\n".join(shown)
 
     assert "within affected range" in text

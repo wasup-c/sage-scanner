@@ -174,6 +174,8 @@ def run_session(analyses: Sequence[FindingAnalysis], ask: Ask = input,
     """
     selected = list(analyses)[:limit] if limit else list(analyses)
     result = SessionResult()
+    # Concepts covered so far. Each is taught once, then applied.
+    taught: set[str] = set()
 
     show("Predict first, then compare. Nothing is penalised — the gap between your "
          "answer and the analysis is where the learning happens.\n")
@@ -182,10 +184,12 @@ def run_session(analyses: Sequence[FindingAnalysis], ask: Ask = input,
         show(f"[{i}/{len(selected)}] Host {a.host_address}")
         show(f"  {raw_nmap_line(a)}")
 
-        for q in questions_for(a):
+        for q in questions_for(a, taught):
             result.questions_asked += 1
             if _ask_choice(q, ask, show, shuffle):
                 result.questions_right += 1
+            if q.once_per_session:
+                taught.add(q.teaches)
 
         level_guess = _ask_level(ask, show)
         reveal(a, show)

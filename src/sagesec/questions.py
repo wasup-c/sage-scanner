@@ -122,6 +122,11 @@ class Question:
     prompt: str
     choices: tuple[Choice, ...]
     teaches: str            # short label: what skill this exercises
+    # True for questions that teach a one-off concept (what KEV is, what
+    # CVSS measures). A session asks each of those once. Without this, a
+    # fifteen-port scan of a domain controller would ask "what does CVSS
+    # measure?" fifteen times, which is how practice turns into tedium.
+    once_per_session: bool = False
 
     @property
     def answer(self) -> Choice:
@@ -205,6 +210,7 @@ def version_question(a: FindingAnalysis) -> Question | None:
                        "version, and no amount of rescanning changes that."),
             ),
             teaches="unknown is not safe",
+        once_per_session=True,
         )
 
     upstream = ident.version if ident else None
@@ -237,6 +243,7 @@ def version_question(a: FindingAnalysis) -> Question | None:
                        "this software."),
             ),
             teaches="distro backporting (the PROBABLE tier)",
+        once_per_session=True,
         )
 
     # Case C: upstream build, no distro marker.
@@ -268,6 +275,7 @@ def version_question(a: FindingAnalysis) -> Question | None:
                        "project's own release."),
             ),
             teaches="original releases vs distribution packages (the CONFIRMED tier)",
+        once_per_session=True,
         )
     return None
 
@@ -322,11 +330,61 @@ def kev_question(a: FindingAnalysis) -> Question | None:
                    "software."),
         ),
         teaches="KEV: evidence of exploitation, not severity",
+        once_per_session=True,
     )
 
 
 # ---------------------------------------------------------------------------
-# 4. What would you do first?
+# 4. What does a CVSS score measure?
+#
+# CVSS appears in nearly every line of SAGE's output and had never been
+# explained. Same gap that KEV had: a number the learner sees constantly and
+# has no model for.
+#
+# The lesson that matters is the contrast with KEV. CVSS scores the FLAW;
+# KEV records ACTIVITY. Confusing the two is why people patch a 9.8 nobody
+# is using before a 5.0 that is in every exploit kit.
+# ---------------------------------------------------------------------------
+
+def cvss_question(a: FindingAnalysis) -> Question | None:
+    scored = [m for m in a.matches if m.cvss]
+    if not scored:
+        return None
+
+    m = max(scored, key=lambda x: x.cvss.score)
+    sev = m.cvss.severity.lower()
+
+    return Question(
+        prompt=f"{m.cve_id} carries a CVSS score of {m.cvss.score} ({sev}).\n"
+               f"  What does that number actually measure?",
+        choices=(
+            Choice("How much damage exploitation would do, and how hard it would be "
+                   "to pull off",
+                   True,
+                   "Right. CVSS rates the flaw itself on a 0-10 scale: can it be "
+                   "reached over the network, does the attacker need an account, what "
+                   "does a successful attack compromise. It says NOTHING about whether "
+                   "anyone is actually doing it — that is what the KEV catalog is for. "
+                   "Severity and activity are separate questions, which is why SAGE "
+                   "checks both."),
+            Choice("How likely the vulnerability is to be exploited this year", False,
+                   "No — CVSS is not a forecast. It describes the characteristics of "
+                   "the flaw, not attacker behaviour. For evidence of real-world "
+                   "exploitation, SAGE checks CISA's KEV catalog instead."),
+            Choice("How many systems worldwide are affected", False,
+                   "No. A bug in software running on millions of hosts and one running "
+                   "on ten can score identically. CVSS rates the flaw, not its reach."),
+            Choice("How long the vulnerability has been publicly known", False,
+                   "No — age is a separate field entirely. A CVE published yesterday "
+                   "and one from 2015 can both score 9.8."),
+        ),
+        teaches="CVSS: severity of the flaw, not evidence of attack",
+        once_per_session=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. What would you do first?
 #
 # Options come from the fired risk rules and pipeline notes, so the correct
 # answer stays correct when the decision table changes.
@@ -431,13 +489,21 @@ def action_question(a: FindingAnalysis) -> Question | None:
     )
 
 
-def questions_for(a: FindingAnalysis) -> list[Question]:
+def questions_for(a: FindingAnalysis,
+                  already_taught: set[str] | None = None) -> list[Question]:
     """Pick the questions this particular finding can actually teach.
 
     Adaptive on purpose. A port-table guess has no version to read, so asking
-    about version strings there would be busywork. Variable question sets
-    also stop the session becoming rote.
+    about version strings there would be busywork.
+
+    `already_taught` holds the `teaches` labels a session has covered. Any
+    question marked once_per_session is dropped if its concept is in there,
+    so a learner meets each idea once and then practises applying it.
     """
+    taught = already_taught or set()
     built = [service_question(a), version_question(a), kev_question(a),
-             action_question(a)]
-    return [q for q in built if q is not None]
+             cvss_question(a), action_question(a)]
+    return [
+        q for q in built
+        if q is not None and not (q.once_per_session and q.teaches in taught)
+    ]
