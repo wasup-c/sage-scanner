@@ -4,4 +4,4 @@ Design principle: security tools and trusted vulnerability databases
 determine the facts; the AI only explains them.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

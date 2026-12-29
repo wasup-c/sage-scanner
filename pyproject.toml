@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sage-security"
-version = "0.1.0"
+version = "0.2.0"
 description = "AI-assisted network security assessment and education. Tools determine the facts; AI explains them."
 readme = "README.md"
 license = { text = "MIT" }
