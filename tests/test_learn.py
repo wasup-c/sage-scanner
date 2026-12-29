@@ -104,18 +104,36 @@ def test_version_question_teaches_the_probable_tier(store):
     q = version_question(by_port(store)[22])
 
     assert "8.9p1 Ubuntu 3ubuntu0.10" in q.prompt
-    assert "backport" in q.answer.text.lower()
+    assert "copies security fixes back" in q.answer.text
     assert "apt changelog" in q.answer.feedback
     assert q.teaches.startswith("distro backporting")
 
 
 def test_version_question_teaches_the_confirmed_tier(store):
-    """The mirror image: no distro marker means no backport ambiguity."""
+    """The mirror image: no distro name means no hidden backport."""
     q = version_question(by_port(store, "apache_2449_scan.xml")[80])
 
     assert "2.4.49" in q.prompt
-    assert "upstream" in q.answer.text.lower()
-    assert "CONFIRMED" in q.answer.text
+    # Must carry its own contrast: a learner who meets this fixture first has
+    # never seen a distro-packaged version to compare against.
+    assert "Ubuntu 3ubuntu0.10" in q.prompt
+    assert "repackaged" in q.answer.text
+    assert "CONFIRMED" in q.answer.feedback
+
+
+def test_version_questions_define_their_own_terms(store):
+    """Regression guard, from a learner who answered wrong because the
+    correct option said "upstream build" and never explained it -- and the
+    feedback on the option they picked used the same undefined word.
+
+    If the learner can only answer by already knowing the jargon, the
+    question is doing no work."""
+    for a, xml in [(by_port(store)[22], "sample"),
+                   (by_port(store, "apache_2449_scan.xml")[80], "apache")]:
+        q = version_question(a)
+        text = q.prompt + " ".join(c.text + c.feedback for c in q.choices)
+
+        assert "upstream" not in text.lower(), f"undefined jargon in {xml} question"
 
 
 def test_version_question_teaches_unknown_is_not_safe(store):

@@ -71,7 +71,8 @@ SERVICE_DESCRIPTIONS: dict[str, str] = {
     "msrpc": "Windows RPC endpoint mapper — tells clients which port a service is on",
     "rpcbind": "Unix RPC port mapper — same idea, Unix side",
     "ntp": "Clock synchronisation",
-    "snmp": "Device monitoring, commonly with a default community string",
+    "snmp": "Device monitoring — often left on a default password called a "
+            "'community string'",
     # databases
     "mysql": "MySQL database",
     "ms-sql-s": "Microsoft SQL Server database",
@@ -216,8 +217,9 @@ def version_question(a: FindingAnalysis) -> Question | None:
                    f"  The '{extra}' part means {ident.distro.title()} packaged this build. "
                    f"Why does that matter?",
             choices=(
-                Choice(f"{ident.distro.title()} backports security fixes without changing "
-                       f"the {upstream} number, so it may already be patched",
+                Choice(f"{ident.distro.title()} copies security fixes back into this "
+                       f"older release without changing the {upstream} number, so it may "
+                       f"already be patched",
                        True,
                        f"Exactly. This is why SAGE rates the match PROBABLE rather than "
                        f"CONFIRMED. NVD says {upstream} is affected; the host may disagree. "
@@ -225,7 +227,8 @@ def version_question(a: FindingAnalysis) -> Question | None:
                 Choice(f"It confirms the host is running {upstream} and is definitely "
                        f"vulnerable", False,
                        "The opposite. The distro suffix is the reason we CANNOT say "
-                       "'definitely'. Backported fixes keep the upstream number unchanged."),
+                       f"'definitely' — a copied-back fix leaves the {upstream} number "
+                       f"exactly as it was."),
                 Choice("It is build metadata with no security meaning", False,
                        "It is the single most important part of this string. It decides "
                        "whether a CVE match is confirmed or merely probable."),
@@ -240,26 +243,31 @@ def version_question(a: FindingAnalysis) -> Question | None:
     if ident and upstream:
         return Question(
             prompt=f"This host reports: '{raw}'.\n"
-                   f"  There is no distribution name in that string. What does that tell "
-                   f"you about a CVE match?",
+                   f"  Some hosts report a Linux distribution's name as well, like "
+                   f"'8.9p1 Ubuntu 3ubuntu0.10'. This one does not — it looks like the "
+                   f"software exactly as its original authors released it.\n"
+                   f"  What does that tell you about a CVE match?",
             choices=(
-                Choice("It looks like an upstream build, so a version match can be "
-                       "CONFIRMED rather than probable",
+                Choice(f"No distribution repackaged it, so there is no hidden backported "
+                       f"fix — a match on {upstream} can be stated plainly",
                        True,
-                       f"Right. With no distro packaging there is no backport to muddy "
-                       f"the picture, so if {upstream} is in an affected range, SAGE says "
-                       f"so plainly."),
+                       "Right. A distribution can patch a security bug without changing "
+                       "the version number, which is why those matches are only "
+                       "PROBABLE. Nothing is hiding here, so SAGE marks it CONFIRMED."),
                 Choice("It means the software is newer and therefore safer", False,
-                       "Nothing about the absence of a distro name implies a newer "
-                       "version. It only removes the backport ambiguity."),
+                       "No. A missing distribution name says nothing about age — "
+                       f"{upstream} could be years old. It only removes the uncertainty "
+                       "about hidden patches."),
                 Choice("CVEs cannot be matched without knowing the distribution", False,
-                       "They can. NVD indexes by upstream version, which is exactly what "
-                       "this string gives us."),
+                       "The opposite. Vulnerability records are indexed by the original "
+                       "project's version number, and that is exactly what this string "
+                       "gives us. A distribution name makes matching HARDER, not easier."),
                 Choice("The banner is probably fake", False,
-                       "Banners can be faked, but 'no distro suffix' is not evidence of "
-                       "that — plenty of software is built from source."),
+                       "Banners can be faked, but 'no distribution name' is not evidence "
+                       "of it — plenty of software is installed straight from the "
+                       "project's own release."),
             ),
-            teaches="upstream builds (the CONFIRMED tier)",
+            teaches="original releases vs distribution packages (the CONFIRMED tier)",
         )
     return None
 
