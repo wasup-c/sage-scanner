@@ -81,6 +81,16 @@ hosts and seeing the actual distribution of match counts.
 
 ---
 
+## Local LLM provider
+
+**Status:** DONE 2026-12-28 · shipped as `OllamaProvider` in
+`src/sagesec/llm/providers.py`. Free, offline, no API key, no new
+dependency (stdlib urllib). Six tests in `test_llm.py` cover the request
+shape, JSON mode, error paths, and that local output goes through the same
+validator as cloud output.
+
+---
+
 ## Nmap flag explainer
 
 **Status:** open · **Raised:** 2026-12-24 · **Priority:** medium
@@ -107,6 +117,102 @@ this balloons. Roughly 40 flags covers everything realistically met.
 Useful side effect: `validate_target()` can run in advisory mode, so the
 explainer can say "this command would be refused -- 192.168.0.50 is outside
 your allowlist" without running anything.
+
+---
+
+## Validator does not check fabricated version numbers
+
+**Status:** open · **Raised:** 2026-12-28 · **Priority:** low
+
+`llm/explainer.py` validates two things about a model response: that every
+CVE ID it mentions was in the supplied set, and that it states the risk
+level the pipeline assigned. It does **not** check version numbers.
+
+The system prompt says "Do not add CVEs, **versions**, exploits, or
+statistics from your own knowledge", so a fabricated version would violate
+the contract and pass validation silently.
+
+### Why it is not fixed
+
+Zero observed instances. It was suspected once -- a local model recommended
+upgrading Apache to "2.4.68 or later" -- and checking the facts block showed
+2.4.68 came straight from an NVD description in the supplied matches. The
+model was correctly grounded.
+
+Building a version check is also fiddly in a way CVE checking is not. CVE
+IDs have one canonical form and a closed set; version strings appear in many
+legitimate shapes ("2.4.x", "the 2.4 series", "2.4.60 or later"), so a naive
+regex would produce false rejections and push good explanations into the
+fallback path.
+
+### What would trigger acting on it
+
+An actual fabricated version appearing in `data/explanation_metrics.jsonl`
+or in reviewed output. Until then this is a hypothetical, and fixing
+hypotheses is how validators acquire false positives.
+
+### Likely approach when it happens
+
+Extract version-like tokens from the response, then accept any that appear
+anywhere in the serialized facts block (match reasons and CVE descriptions
+both legitimately contain them). Reject only tokens with no source at all.
+Log rather than reject at first, to measure the false-positive rate before
+making it a hard check.
+
+---
+
+## Lab clients point at the MacBook's Ollama over Tailscale
+
+**Status:** open · **Raised:** 2026-12-28 · **Priority:** medium
+
+### The idea
+
+Run the Ollama server on the MacBook (M1 Pro, Metal-accelerated) and have
+SAGE instances inside the lab reach it over the existing Tailscale tailnet,
+rather than running a second model on the Proxmox box.
+
+```bash
+# MacBook
+OLLAMA_HOST=0.0.0.0:11434 ollama serve
+
+# Kali (10.10.10.30)
+export SAGE_OLLAMA_HOST=http://<mac-tailscale-ip>:11434
+sage analyze ~/dc01.xml --explain
+```
+
+### Why this shape
+
+The Proxmox host has 32 GB shared across `ubuntu-server`, `dc01`,
+`win11-endpoint`, the Tailscale LXC, `kali`, and Security Onion still to
+come -- which alone wants 16 GB. An 8B model needs 6-8 GB resident, and
+with no GPU passthrough it would run CPU-only at a few tokens per second.
+The M1 Pro does the same work an order of magnitude faster and costs the
+lab nothing.
+
+It also demonstrates that `OllamaProvider` is network-transparent: the only
+thing that changes is one environment variable. Good evidence that the
+provider seam is real rather than decorative.
+
+### Before making it permanent
+
+`OLLAMA_HOST=0.0.0.0` exposes an **unauthenticated** API on every interface
+the Mac has. Acceptable over a Tailscale-only path; not something to leave
+running on a public network.
+
+If this becomes the standing setup:
+
+- Bind to the Tailscale interface specifically rather than `0.0.0.0`
+- Add an entry to THREAT_MODEL.md under TB4 (the LLM boundary) covering an
+  unauthenticated inference endpoint reachable from the lab segment
+- Consider whether scan data crossing `vmbr1` -> tailnet -> Mac changes the
+  data-handling story (it should not -- it never leaves equipment C owns --
+  but it is worth stating rather than assuming)
+
+### Related
+
+Pairs with the existing split where `sage.db` is synced on the Mac and
+copied into the lab because `vmbr1` has no internet. Same principle: scan
+where the targets are, compute where the capacity is.
 
 ---
 

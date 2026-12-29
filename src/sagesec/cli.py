@@ -13,6 +13,7 @@ correct -- and then rewritten anyway.
     sage nvd-sync --product VENDOR:PRODUCT      fetch CVEs for one product
     sage db-status                              what the local database holds
     sage analyze FILE [--explain] [--json]      full pipeline on saved Nmap XML
+    sage learn FILE                             predict-then-reveal practice
 
 --json emits the complete finding schema. That is what makes a future web
 frontend a consumer of this tool rather than a rewrite of it.
@@ -154,6 +155,23 @@ def cmd_analyze(args) -> int:
     return 0
 
 
+def cmd_learn(args) -> int:
+    """Interactive practice. Imported lazily so `sage --help` stays fast and
+    the learning mode's imports never affect other commands."""
+    from .learn import run_session
+
+    result = parse_nmap_xml_file(args.file)
+    with VulnStore(args.db) as store:
+        analyses = analyze_scan(result, store)
+
+    if not analyses:
+        print("No open ports to practice on.")
+        return 0
+
+    run_session(analyses)
+    return 0
+
+
 def cmd_nvd_sync(args) -> int:
     """Fetch CVEs for specific products, or for everything a scan identified.
 
@@ -223,6 +241,9 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("db-status", help="show what the local database contains")
 
+    p = sub.add_parser("learn", help="predict-then-reveal practice on a saved scan")
+    p.add_argument("file")
+
     p = sub.add_parser("analyze", help="run the full pipeline on saved Nmap XML")
     p.add_argument("file")
     p.add_argument("--explain", action="store_true",
@@ -273,6 +294,9 @@ def main(argv: list[str] | None = None) -> int:
 
         elif args.command == "analyze":
             return cmd_analyze(args)
+
+        elif args.command == "learn":
+            return cmd_learn(args)
 
     except BrokenPipeError:
         # The reader closed the pipe before we finished writing, e.g.
