@@ -13,6 +13,7 @@ from sagesec.parser import parse_nmap_xml_file
 from sagesec.questions import (
     SERVICE_DESCRIPTIONS,
     action_question,
+    kev_question,
     questions_for,
     service_question,
     version_question,
@@ -146,10 +147,62 @@ def test_action_for_cleartext_is_to_replace_the_protocol(store):
     assert "no patch for a protocol" in q.answer.feedback
 
 
-def test_action_for_kev_is_urgency(store):
+def test_kev_action_does_not_give_itself_away(store):
+    """The option must not name "CISA" or "KEV". Naming the one concept the
+    learner does not recognise makes it the obvious pick, and they get it
+    right without learning anything. kev_question() teaches the term."""
     q = action_question(by_port(store, "apache_2449_scan.xml")[80])
 
-    assert "CISA" in q.answer.text or "actively-exploited" in q.answer.text
+    assert "urgen" in q.answer.text.lower() or "today" in q.answer.text.lower()
+    for choice in q.choices:
+        assert "CISA" not in choice.text
+        assert "KEV" not in choice.text
+
+
+def test_distractors_are_plausible_not_obviously_wrong(store):
+    """An earlier version offered only absurd options, so the right answer
+    was the single reasonable one -- gettable without understanding."""
+    q = action_question(by_port(store)[3306])
+    wrong = [c.text for c in q.choices if not c.correct]
+
+    assert any("firewall" in w.lower() for w in wrong)      # real action, wrong here
+    assert len(wrong) == 3
+
+
+def test_distractor_pool_excludes_the_real_answer(store):
+    """A port-table guess should be answered by rescanning, so "rescan" must
+    not also appear as a wrong option."""
+    q = action_question(by_port(store)[3306])
+
+    assert "-sV" in q.answer.text
+    assert sum("-sV" in c.text or "fingerprint" in c.text for c in q.choices) == 1
+
+
+# --- the KEV question -----------------------------------------------------
+
+def test_kev_question_teaches_evidence_not_severity(store):
+    q = kev_question(by_port(store, "apache_2449_scan.xml")[80])
+
+    assert "CVE-2021-41773" in q.prompt
+    assert "Known Exploited Vulnerabilities" in q.prompt
+    assert "real attack" in q.answer.text
+    # The feedback must explain WHY the risk table ranks KEV above CVSS.
+    assert "outranks" in q.answer.feedback
+    assert "sage kev-check" in q.answer.feedback
+    assert "cisa.gov" in q.answer.feedback
+
+
+def test_kev_question_distractor_separates_kev_from_cvss(store):
+    """The commonest misconception: that KEV just means 'very severe'."""
+    q = kev_question(by_port(store, "apache_2449_scan.xml")[80])
+    cvss_option = next(c for c in q.choices if "CVSS" in c.text and not c.correct)
+
+    assert "independent" in cvss_option.feedback
+
+
+def test_kev_question_skipped_without_a_kev_match(store):
+    assert kev_question(by_port(store)[22]) is None
+    assert kev_question(by_port(store)[3306]) is None
 
 
 def test_action_for_probable_is_to_verify_on_the_host(store):
@@ -176,6 +229,11 @@ def test_questions_adapt_to_the_finding(store):
     assert [q.teaches for q in questions_for(ports[22])] == [
         "service vocabulary", "distro backporting (the PROBABLE tier)",
         "turning a finding into an action",
+    ]
+    # The KEV question only appears where there is a KEV match to explain.
+    apache = by_port(store, "apache_2449_scan.xml")[80]
+    assert "KEV: evidence of exploitation, not severity" in [
+        q.teaches for q in questions_for(apache)
     ]
     # No version to read on a port-number guess, so that question is skipped.
     assert "distro backporting (the PROBABLE tier)" not in [

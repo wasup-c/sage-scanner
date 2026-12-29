@@ -265,23 +265,102 @@ def version_question(a: FindingAnalysis) -> Question | None:
 
 
 # ---------------------------------------------------------------------------
-# 3. What would you do first?
+# 3. What is CISA KEV?
+#
+# Added after a learner reported that an action option naming "CISA's
+# actively-exploited list" was both a giveaway (the only option that sounded
+# like a real concept) and useless (it named a term it never defined).
+#
+# KEV is one of the two judgments the risk table is built on, so it earns a
+# question of its own rather than a mention inside another answer.
+# ---------------------------------------------------------------------------
+
+KEV_CATALOG_URL = "https://www.cisa.gov/known-exploited-vulnerabilities-catalog"
+
+
+def kev_question(a: FindingAnalysis) -> Question | None:
+    """Only asked when this finding actually has a KEV match."""
+    hits = [m for m in a.matches if m.in_kev]
+    if not hits:
+        return None
+
+    cve = hits[0].cve_id
+    score = f" (CVSS {hits[0].cvss.score})" if hits[0].cvss else ""
+
+    return Question(
+        prompt=f"{cve}{score} appears in CISA's Known Exploited Vulnerabilities "
+               f"catalog, usually shortened to KEV.\n"
+               f"  What does a place on that list tell you?",
+        choices=(
+            Choice("Someone has been caught using it in a real attack",
+                   True,
+                   f"Right. KEV is a list of vulnerabilities with confirmed "
+                   f"exploitation in the wild — evidence, not prediction. That is why "
+                   f"SAGE's R-KEV rule outranks any CVSS score: a 5.0 attackers are "
+                   f"actually using beats a 9.8 nobody has touched. "
+                   f"Look one up yourself: sage kev-check {cve}  —  or browse the "
+                   f"catalog at {KEV_CATALOG_URL}"),
+            Choice("It scored above 9.0 on the CVSS severity scale", False,
+                   "No — the two are independent. CVSS models how bad exploitation "
+                   "WOULD be; KEV records that exploitation IS happening. Plenty of "
+                   "KEV entries score below 9.0, and plenty of 9.8s never make the "
+                   "list."),
+            Choice("CISA found the vulnerability and reported it", False,
+                   "No — KEV says nothing about who discovered it. It records only "
+                   "that exploitation has been observed."),
+            Choice("It only affects US federal government systems", False,
+                   "No. The remediation deadlines are binding on US federal agencies, "
+                   "but the vulnerability itself affects everyone running the "
+                   "software."),
+        ),
+        teaches="KEV: evidence of exploitation, not severity",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. What would you do first?
 #
 # Options come from the fired risk rules and pipeline notes, so the correct
 # answer stays correct when the decision table changes.
 # ---------------------------------------------------------------------------
 
-_WRONG_ACTIONS = [
-    Choice("Take the host offline immediately", False,
-           "Rarely the first move. Confirm the finding is real before causing an "
-           "outage — that is what the confidence tier is for."),
-    Choice("Nothing — the scanner would have said if it were serious", False,
-           "The scanner reports what it can see. Acting on it is the analyst's job, "
-           "and an unverified match still needs checking."),
-    Choice("Report it as a confirmed breach", False,
-           "A vulnerable version is not a compromise. Those are different claims and "
-           "conflating them destroys your credibility."),
-]
+# Distractors are deliberately PLAUSIBLE. An earlier version offered only
+# obviously-wrong options ("report it as a breach"), which meant the correct
+# answer stood out as the single reasonable choice -- gettable without
+# understanding anything. These are real actions that are simply wrong for
+# this particular finding.
+_PLAUSIBLE_WRONG = {
+    "patch": Choice(
+        "Apply vendor updates for the matched CVEs", False,
+        "Reasonable in general, wrong here. Read the finding again: something "
+        "earlier in the chain has to be settled first."),
+    "firewall": Choice(
+        "Restrict the service with a firewall rule", False,
+        "Not wrong as hardening, but it does not address what this finding is "
+        "actually telling you."),
+    "rescan": Choice(
+        "Rescan the host with -sV to fingerprint the service", False,
+        "Nmap already fingerprinted this one — rescanning would return the same "
+        "answer."),
+    "offline": Choice(
+        "Take the host offline immediately", False,
+        "Rarely the first move. Confirm the finding is real before causing an "
+        "outage — that is what the confidence tier is for."),
+    "nothing": Choice(
+        "Nothing — the scanner would have flagged it harder if it mattered", False,
+        "The scanner reports what it can see; acting on it is the analyst's job. "
+        "An unverified match still needs checking."),
+    "breach": Choice(
+        "Report it to the incident response team as a confirmed breach", False,
+        "A vulnerable version is not a compromise. Conflating those two claims "
+        "destroys your credibility fast."),
+}
+
+
+def _distractors(exclude: str) -> list[Choice]:
+    """Three wrong answers, skipping the one that would actually be correct
+    for this finding."""
+    return [c for key, c in _PLAUSIBLE_WRONG.items() if key != exclude][:3]
 
 
 def action_question(a: FindingAnalysis) -> Question | None:
@@ -290,25 +369,29 @@ def action_question(a: FindingAnalysis) -> Question | None:
 
     # Ordered most to least specific: the first match wins, so a port-table
     # guess asks about rescanning rather than about patching.
+    wrong_key = "rescan"
     if svc is not None and svc.is_port_table_guess:
+        wrong_key = "rescan"
         right = Choice(
             f"Rescan with -sV to find out what is really listening on "
             f"{a.finding.port}", True,
             "Right. Nmap guessed from the port number alone, so nothing here is "
             "confirmed. Everything else has to wait on identifying the service.")
     elif "R-CLEARTEXT" in rule_ids:
+        wrong_key = "patch"
         right = Choice(
             f"Replace {svc.name if svc else 'it'} with an encrypted equivalent and "
             f"disable the plain-text service", True,
             "Right. There is no patch for a protocol that was designed without "
             "encryption — the fix is to stop using it.")
     elif "R-KEV" in rule_ids:
+        wrong_key = "patch"
         right = Choice(
-            "Treat it as urgent: this is on CISA's actively-exploited list, so patch "
-            "or isolate it now", True,
-            "Right. KEV means attackers are using it in the wild today. That "
-            "outranks any severity score.")
+            "Patch or isolate it today, ahead of anything else on this host", True,
+            "Right. Exploitation is already happening in the wild, so this one does "
+            "not wait for the next maintenance window.")
     elif any(m.tier is ConfidenceTier.PROBABLE for m in a.matches):
+        wrong_key = "patch"
         pkg = a.identity.distro if a.identity else "distro"
         right = Choice(
             f"Check on the host whether the {pkg} package already carries a "
@@ -316,6 +399,7 @@ def action_question(a: FindingAnalysis) -> Question | None:
             "Right. PROBABLE means exactly this: verify before you act. "
             "apt changelog <package> | grep CVE- settles it in one command.")
     elif "R-EXPOSED-SENSITIVE" in rule_ids:
+        wrong_key = "firewall"
         right = Choice(
             "Check whether this service needs to be reachable from the network at "
             "all, and firewall it if not", True,
@@ -334,7 +418,7 @@ def action_question(a: FindingAnalysis) -> Question | None:
 
     return Question(
         prompt="What would you do first?",
-        choices=(right, *_WRONG_ACTIONS),
+        choices=(right, *_distractors(wrong_key)),
         teaches="turning a finding into an action",
     )
 
@@ -346,5 +430,6 @@ def questions_for(a: FindingAnalysis) -> list[Question]:
     about version strings there would be busywork. Variable question sets
     also stop the session becoming rote.
     """
-    built = [service_question(a), version_question(a), action_question(a)]
+    built = [service_question(a), version_question(a), kev_question(a),
+             action_question(a)]
     return [q for q in built if q is not None]
