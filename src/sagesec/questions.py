@@ -1,0 +1,350 @@
+"""Multiple-choice questions generated from a finding.
+
+WHY MULTIPLE CHOICE
+-------------------
+The first version of learning mode asked open questions: "what would you
+check or do first?". A beginner has no vocabulary of possible actions, so
+they type something generic, learn nothing, and the question becomes noise.
+
+Multiple choice supplies the vocabulary. You cannot recall an option you
+have never seen, but you can recognise it, and recognition is where learning
+starts.
+
+WHY THE OPTIONS ARE GENERATED, NOT HARDCODED
+--------------------------------------------
+The right answer is already in the analysis. R-EXPOSED-SENSITIVE literally
+says databases should only accept connections from application servers. The
+pipeline notes literally say "run a service scan (-sV) to identify it". The
+confidence tier literally says whether a backport might apply.
+
+So the questions read the FindingAnalysis and build options from it. The
+same four-option shape teaches a different lesson on every finding, and the
+answers stay correct automatically when the risk rules change.
+
+THE THREE SKILLS
+----------------
+1. What is this service?        -- vocabulary, especially on odd ports
+2. What does the version mean?  -- THE skill the whole project rests on
+3. What should I do?            -- turning a finding into an action
+
+Risk level is asked separately in learn.py, because it is the one that gets
+scored.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .models import ConfidenceTier, FindingAnalysis
+
+# ---------------------------------------------------------------------------
+# What services are. Plain language, no jargon that needs its own glossary.
+#
+# GROW THIS as you meet services in your lab -- same as PRODUCT_ALIASES in
+# cpe.py. The Windows entries matter most: those are the ones nobody can
+# name from the port number, and they are all over a domain controller.
+# ---------------------------------------------------------------------------
+SERVICE_DESCRIPTIONS: dict[str, str] = {
+    # remote access
+    "ssh": "Encrypted remote shell — log in and run commands on the host",
+    "telnet": "Remote shell with NO encryption — credentials travel in clear text",
+    "ms-wbt-server": "Windows Remote Desktop (RDP) — full graphical login",
+    "vnc": "Remote desktop sharing — often weakly authenticated",
+    # web
+    "http": "Web server, unencrypted",
+    "https": "Web server over TLS",
+    "http-proxy": "Forwards web requests on behalf of other machines",
+    "ajp13": "Apache JServ Protocol — back channel to a Java application server",
+    # file transfer and sharing
+    "ftp": "File transfer with NO encryption — credentials in clear text",
+    "microsoft-ds": "Windows SMB — file and printer sharing, and much of AD",
+    "netbios-ssn": "Legacy Windows file sharing, predates SMB over TCP",
+    "nfs": "Unix network file system",
+    # directory and auth (your AD lab)
+    "ldap": "Directory lookups — in Active Directory, the domain database itself",
+    "ldapssl": "Directory lookups over TLS",
+    "kerberos-sec": "Kerberos — issues the tickets that authenticate domain users",
+    "kpasswd5": "Kerberos password changes",
+    "globalcatLDAP": "Active Directory Global Catalog — forest-wide directory search",
+    # infrastructure
+    "domain": "DNS — translates names into IP addresses",
+    "msrpc": "Windows RPC endpoint mapper — tells clients which port a service is on",
+    "rpcbind": "Unix RPC port mapper — same idea, Unix side",
+    "ntp": "Clock synchronisation",
+    "snmp": "Device monitoring, commonly with a default community string",
+    # databases
+    "mysql": "MySQL database",
+    "ms-sql-s": "Microsoft SQL Server database",
+    "postgresql": "PostgreSQL database",
+    "oracle-tns": "Oracle database listener",
+    "mongodb": "MongoDB database",
+    "redis": "In-memory data store — unauthenticated by default in older versions",
+    "memcached": "In-memory cache — no authentication at all",
+    "elasticsearch": "Search and analytics store",
+    # mail
+    "smtp": "Sends mail between servers",
+    "pop3": "Retrieves mail, unencrypted",
+    "imap": "Reads mail on the server, unencrypted",
+}
+
+# Plausible wrong answers, drawn from the same pool so distractors are real
+# services rather than nonsense. Grouped so a distractor is from a different
+# family than the answer -- "is it a database or a mail server?" is a more
+# useful question than "which of these four databases is it?".
+_FAMILIES = {
+    "remote": ["ssh", "telnet", "ms-wbt-server", "vnc"],
+    "web": ["http", "https", "http-proxy", "ajp13"],
+    "files": ["ftp", "microsoft-ds", "netbios-ssn", "nfs"],
+    "auth": ["ldap", "kerberos-sec", "globalcatLDAP", "kpasswd5"],
+    "infra": ["domain", "msrpc", "rpcbind", "ntp", "snmp"],
+    "db": ["mysql", "ms-sql-s", "postgresql", "redis", "mongodb"],
+    "mail": ["smtp", "pop3", "imap"],
+}
+
+
+def _family_of(service: str) -> str | None:
+    for family, members in _FAMILIES.items():
+        if service in members:
+            return family
+    return None
+
+
+@dataclass(frozen=True)
+class Choice:
+    text: str
+    correct: bool
+    feedback: str = ""      # shown after answering, right or wrong
+
+
+@dataclass(frozen=True)
+class Question:
+    prompt: str
+    choices: tuple[Choice, ...]
+    teaches: str            # short label: what skill this exercises
+
+    @property
+    def answer(self) -> Choice:
+        return next(c for c in self.choices if c.correct)
+
+
+# ---------------------------------------------------------------------------
+# 1. What is this service?
+# ---------------------------------------------------------------------------
+
+def service_question(a: FindingAnalysis) -> Question | None:
+    """Only asked when we can name the service. Skipped otherwise -- there is
+    no lesson in guessing about something nobody identified."""
+    svc = a.finding.service
+    name = (svc.name or "").lower() if svc else ""
+    if name not in SERVICE_DESCRIPTIONS:
+        return None
+
+    correct = SERVICE_DESCRIPTIONS[name]
+    family = _family_of(name)
+
+    # Distractors from OTHER families, so the question is "what kind of thing
+    # is this?" rather than a coin flip between two databases.
+    pool = [
+        SERVICE_DESCRIPTIONS[s]
+        for fam, members in _FAMILIES.items() if fam != family
+        for s in members
+        if s in SERVICE_DESCRIPTIONS and SERVICE_DESCRIPTIONS[s] != correct
+    ]
+    distractors = pool[:: max(1, len(pool) // 3)][:3]
+
+    guessed = svc.is_port_table_guess if svc else False
+    note = (" (Nmap guessed this from the port number, so treat it as a hypothesis)"
+            if guessed else "")
+
+    return Question(
+        prompt=f"Nmap reports this service as '{name}'. What does it do?{note}",
+        choices=tuple(
+            [Choice(correct, True, f"'{name}' is: {correct}")]
+            + [Choice(d, False, f"That describes a different service. '{name}' is: {correct}")
+               for d in distractors]
+        ),
+        teaches="service vocabulary",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. What does the version string tell you?
+#
+# THE most important question in the file. Every confidence tier in SAGE
+# comes down to reading this string, so a learner who cannot read it cannot
+# understand why a finding is PROBABLE rather than CONFIRMED.
+# ---------------------------------------------------------------------------
+
+def version_question(a: FindingAnalysis) -> Question | None:
+    svc = a.finding.service
+    ident = a.identity
+    raw = svc.version if svc else None
+
+    # Case A: no version at all.
+    if not raw:
+        if svc is None or not svc.product:
+            return None
+        return Question(
+            prompt=f"Nmap identified '{svc.product}' but reported no version. "
+                   f"What does that mean for finding vulnerabilities?",
+            choices=(
+                Choice("CVEs cannot be matched — but unknown is not the same as safe",
+                       True,
+                       "Right. CVE records are indexed by version. With no version there "
+                       "is nothing to compare, so SAGE reports no matches AND says why. "
+                       "The service could still be badly out of date."),
+                Choice("The service is up to date, since there is nothing to report", False,
+                       "No — a blank result means 'not checked', not 'clean'. That is "
+                       "exactly why SAGE prints a note instead of staying silent."),
+                Choice("The service has no known vulnerabilities", False,
+                       "No — we never looked. Without a version there is nothing to look "
+                       "up."),
+                Choice("Nmap failed and the scan should be re-run", False,
+                       "Not necessarily. Plenty of daemons simply do not advertise a "
+                       "version, and no amount of rescanning changes that."),
+            ),
+            teaches="unknown is not safe",
+        )
+
+    upstream = ident.version if ident else None
+
+    # Case B: distro package. The PROBABLE tier in one question.
+    if ident and ident.distro:
+        extra = raw.split(maxsplit=1)[1] if " " in raw else raw
+        return Question(
+            prompt=f"This host reports: '{raw}'.\n"
+                   f"  The '{extra}' part means {ident.distro.title()} packaged this build. "
+                   f"Why does that matter?",
+            choices=(
+                Choice(f"{ident.distro.title()} backports security fixes without changing "
+                       f"the {upstream} number, so it may already be patched",
+                       True,
+                       f"Exactly. This is why SAGE rates the match PROBABLE rather than "
+                       f"CONFIRMED. NVD says {upstream} is affected; the host may disagree. "
+                       f"Settle it on the box: apt changelog <package> | grep CVE-"),
+                Choice(f"It confirms the host is running {upstream} and is definitely "
+                       f"vulnerable", False,
+                       "The opposite. The distro suffix is the reason we CANNOT say "
+                       "'definitely'. Backported fixes keep the upstream number unchanged."),
+                Choice("It is build metadata with no security meaning", False,
+                       "It is the single most important part of this string. It decides "
+                       "whether a CVE match is confirmed or merely probable."),
+                Choice("It means the package is unofficial and should be removed", False,
+                       "No — a distro-packaged build is the normal, supported way to run "
+                       "this software."),
+            ),
+            teaches="distro backporting (the PROBABLE tier)",
+        )
+
+    # Case C: upstream build, no distro marker.
+    if ident and upstream:
+        return Question(
+            prompt=f"This host reports: '{raw}'.\n"
+                   f"  There is no distribution name in that string. What does that tell "
+                   f"you about a CVE match?",
+            choices=(
+                Choice("It looks like an upstream build, so a version match can be "
+                       "CONFIRMED rather than probable",
+                       True,
+                       f"Right. With no distro packaging there is no backport to muddy "
+                       f"the picture, so if {upstream} is in an affected range, SAGE says "
+                       f"so plainly."),
+                Choice("It means the software is newer and therefore safer", False,
+                       "Nothing about the absence of a distro name implies a newer "
+                       "version. It only removes the backport ambiguity."),
+                Choice("CVEs cannot be matched without knowing the distribution", False,
+                       "They can. NVD indexes by upstream version, which is exactly what "
+                       "this string gives us."),
+                Choice("The banner is probably fake", False,
+                       "Banners can be faked, but 'no distro suffix' is not evidence of "
+                       "that — plenty of software is built from source."),
+            ),
+            teaches="upstream builds (the CONFIRMED tier)",
+        )
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 3. What would you do first?
+#
+# Options come from the fired risk rules and pipeline notes, so the correct
+# answer stays correct when the decision table changes.
+# ---------------------------------------------------------------------------
+
+_WRONG_ACTIONS = [
+    Choice("Take the host offline immediately", False,
+           "Rarely the first move. Confirm the finding is real before causing an "
+           "outage — that is what the confidence tier is for."),
+    Choice("Nothing — the scanner would have said if it were serious", False,
+           "The scanner reports what it can see. Acting on it is the analyst's job, "
+           "and an unverified match still needs checking."),
+    Choice("Report it as a confirmed breach", False,
+           "A vulnerable version is not a compromise. Those are different claims and "
+           "conflating them destroys your credibility."),
+]
+
+
+def action_question(a: FindingAnalysis) -> Question | None:
+    svc = a.finding.service
+    rule_ids = {r.rule_id for r in a.risk.fired_rules}
+
+    # Ordered most to least specific: the first match wins, so a port-table
+    # guess asks about rescanning rather than about patching.
+    if svc is not None and svc.is_port_table_guess:
+        right = Choice(
+            f"Rescan with -sV to find out what is really listening on "
+            f"{a.finding.port}", True,
+            "Right. Nmap guessed from the port number alone, so nothing here is "
+            "confirmed. Everything else has to wait on identifying the service.")
+    elif "R-CLEARTEXT" in rule_ids:
+        right = Choice(
+            f"Replace {svc.name if svc else 'it'} with an encrypted equivalent and "
+            f"disable the plain-text service", True,
+            "Right. There is no patch for a protocol that was designed without "
+            "encryption — the fix is to stop using it.")
+    elif "R-KEV" in rule_ids:
+        right = Choice(
+            "Treat it as urgent: this is on CISA's actively-exploited list, so patch "
+            "or isolate it now", True,
+            "Right. KEV means attackers are using it in the wild today. That "
+            "outranks any severity score.")
+    elif any(m.tier is ConfidenceTier.PROBABLE for m in a.matches):
+        pkg = a.identity.distro if a.identity else "distro"
+        right = Choice(
+            f"Check on the host whether the {pkg} package already carries a "
+            f"backported fix", True,
+            "Right. PROBABLE means exactly this: verify before you act. "
+            "apt changelog <package> | grep CVE- settles it in one command.")
+    elif "R-EXPOSED-SENSITIVE" in rule_ids:
+        right = Choice(
+            "Check whether this service needs to be reachable from the network at "
+            "all, and firewall it if not", True,
+            "Right. Attack-surface management: the cheapest fix for an exposed "
+            "service is often to stop exposing it.")
+    elif not a.matches:
+        right = Choice(
+            "Confirm the service is actually needed, and disable it if not", True,
+            "Right. No known vulnerability still means one more thing listening, "
+            "and one more thing to keep patched.")
+    else:
+        right = Choice(
+            "Review the matched CVEs and apply vendor updates", True,
+            "Right — with the tiers in mind: confirmed matches first, probable ones "
+            "after you have verified them.")
+
+    return Question(
+        prompt="What would you do first?",
+        choices=(right, *_WRONG_ACTIONS),
+        teaches="turning a finding into an action",
+    )
+
+
+def questions_for(a: FindingAnalysis) -> list[Question]:
+    """Pick the questions this particular finding can actually teach.
+
+    Adaptive on purpose. A port-table guess has no version to read, so asking
+    about version strings there would be busywork. Variable question sets
+    also stop the session becoming rote.
+    """
+    built = [service_question(a), version_question(a), action_question(a)]
+    return [q for q in built if q is not None]

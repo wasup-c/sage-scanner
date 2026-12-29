@@ -2,61 +2,87 @@
 
 WHY THIS EXISTS
 ---------------
-Showing someone an answer feels like teaching and mostly isn't. They read it,
-it makes sense, they feel informed, and a week later they cannot reproduce
-any of it. Recognition is not recall.
+Showing someone an answer feels like teaching and mostly isn't. They read
+it, it makes sense, they feel informed, and a week later they cannot
+reproduce any of it. Recognition is not recall.
 
 Having someone COMMIT to a guess first, then compare against the real
-answer, is retrieval practice -- one of the most reliably supported findings
-in learning research. The gap between what you guessed and what is true is
+answer, is retrieval practice. The gap between the guess and the truth is
 where the learning happens, and you only get that gap if you guessed first.
 
-So: the learner sees exactly what raw Nmap would show them. Nothing else.
-They predict. Only then does SAGE reveal what it found.
+WHAT THE LEARNER SEES
+---------------------
+Exactly the Nmap line, as it would appear in a terminal. No tier, no CVE
+count, no risk level. Realism matters: the point is to practise reading what
+you will actually be looking at.
 
-This is the feature that makes SAGE a teaching tool rather than an answer
-machine. Without it, the project is a nicer-looking scanner.
+THE QUESTIONS
+-------------
+Multiple choice, generated from the finding (see questions.py):
+
+  1. What does this service do?          -- vocabulary
+  2. What does the version string mean?  -- the skill the project rests on
+  3. What risk level?                    -- the one that gets scored
+  4. What would you do first?            -- finding into action
+
+Question 2 is the important one. Every confidence tier in SAGE comes down to
+reading a string like "8.9p1 Ubuntu 3ubuntu0.10" and noticing that "Ubuntu"
+is why the match is probable rather than confirmed. A learner who cannot
+read that cannot understand the tool's central idea.
+
+Only the risk question is scored. The others give immediate feedback and
+move on -- scoring everything would turn practice into an exam, which is the
+opposite of the intent.
 
 WHY ask AND show ARE PARAMETERS
 -------------------------------
-Defaulting to input() and print() keeps normal use simple, but passing them
-in means a test can drive an entire session with scripted answers and assert
-on everything displayed. An interactive feature that cannot be tested tends
-to rot quietly.
+Defaulting to input() and print() keeps normal use simple; injecting them
+means a test can drive a whole session with scripted answers and assert on
+every line displayed. Interactive features that cannot be tested rot.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import random
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 from .models import FindingAnalysis, RiskLevel
+from .questions import Question, questions_for
 
 Ask = Callable[[str], str]
 Show = Callable[[str], None]
+Shuffle = Callable[[list], None]
 
-# Ordered low to high. Index distance is how "close" a guess was.
+# Ordered low to high. Index distance is how close a risk guess was.
 LEVELS = [lvl.value for lvl in RiskLevel]
 
 
 @dataclass
 class SessionResult:
     total: int = 0
-    exact: int = 0
-    close: int = 0                 # off by exactly one level
+    exact: int = 0                 # risk level guessed exactly
+    close: int = 0                 # risk level off by one
+    questions_asked: int = 0
+    questions_right: int = 0
     guesses: list[dict] = field(default_factory=list)
 
     @property
     def score_percent(self) -> int:
         return round(100 * self.exact / self.total) if self.total else 0
 
+    @property
+    def question_percent(self) -> int:
+        return (round(100 * self.questions_right / self.questions_asked)
+                if self.questions_asked else 0)
+
 
 def raw_nmap_line(a: FindingAnalysis) -> str:
-    """What the learner sees BEFORE guessing: plain Nmap output, nothing more.
+    """What the learner sees BEFORE answering: plain Nmap output, nothing more.
 
-    This function is the integrity of the whole exercise. If it leaked the
-    tier, the CVE count or the risk level, the learner would be guessing
-    from the answer. There is a test asserting "CVE" never appears here.
+    This function is the integrity of the exercise. If it leaked the tier,
+    the CVE count or the risk level, the learner would be reading the answer
+    rather than reasoning toward it. A test asserts none of those appear.
     """
     f = a.finding
     svc = f.service
@@ -66,29 +92,51 @@ def raw_nmap_line(a: FindingAnalysis) -> str:
     return f"{f.port}/{f.protocol}  {f.state}  {name}  {detail}".rstrip()
 
 
-def _ask_level(ask: Ask, show: Show) -> str:
-    """Re-ask until the answer is one of the five levels.
+def _ask_choice(q: Question, ask: Ask, show: Show, shuffle: Shuffle) -> bool:
+    """Present one multiple-choice question. Returns whether it was answered
+    correctly. Feedback is shown either way -- a wrong answer that explains
+    itself teaches more than a right one that does not."""
+    options = list(q.choices)
+    shuffle(options)
 
-    Deliberately forgiving: a typo should not end the session or silently
-    record a wrong answer the learner did not intend.
-    """
+    show(f"\n  {q.prompt}")
+    for i, choice in enumerate(options, start=1):
+        show(f"    {i}) {choice.text}")
+
     while True:
-        answer = ask(f"  Risk level? ({'/'.join(LEVELS)}): ").strip().lower()
+        raw = ask(f"  Your answer (1-{len(options)}): ").strip()
+        if raw.isdigit() and 1 <= int(raw) <= len(options):
+            picked = options[int(raw) - 1]
+            break
+        show(f"  Please enter a number from 1 to {len(options)}.")
+
+    show(f"  {'Correct.' if picked.correct else 'Not quite.'} {picked.feedback}")
+    if not picked.correct:
+        show(f"  The answer was: {q.answer.text}")
+    return picked.correct
+
+
+def _ask_level(ask: Ask, show: Show) -> str:
+    """The scored question. Free-form rather than multiple choice, because
+    the five levels are a fixed vocabulary the learner should internalise
+    rather than pick from a list each time."""
+    while True:
+        answer = ask(f"\n  What risk level would you assign? "
+                     f"({'/'.join(LEVELS)}): ").strip().lower()
         if answer in LEVELS:
             return answer
         show("  Please type one of the listed levels.")
 
 
 def reveal(a: FindingAnalysis, show: Show) -> None:
-    """Show the analysis AFTER the guess is locked in.
+    """Show the analysis AFTER the guesses are locked in.
 
-    Deliberately shows the REASONING, not just the verdict: the match reason,
-    the fired rule IDs, the pipeline notes. A learner who sees only
-    "CRITICAL" learns a label. One who sees "within affected range [8.5, 9.8)
-    but Ubuntu may have backported it" learns how the judgment was made.
+    Shows the REASONING, not just the verdict. A learner who sees "HIGH"
+    learns a label; one who sees "within affected range [8.5, 9.8) but Ubuntu
+    may have backported it" learns how the judgment was made.
     """
     ident = a.identity
-    show("  --- SAGE's analysis ---")
+    show("\n  --- SAGE's analysis ---")
 
     if ident:
         version = ident.version or "unknown version"
@@ -115,49 +163,55 @@ def reveal(a: FindingAnalysis, show: Show) -> None:
         show(f"    {rule.rule_id}: {rule.explanation}")
 
 
-def run_session(analyses: list[FindingAnalysis], ask: Ask = input,
-                show: Show = print) -> SessionResult:
-    """Run one practice session over a scan's findings."""
-    result = SessionResult()
-    show("Predict first, then compare. There are no penalties -- the gap between "
-         "your guess and the analysis is where the learning happens.\n")
+def run_session(analyses: Sequence[FindingAnalysis], ask: Ask = input,
+                show: Show = print, shuffle: Shuffle = random.shuffle,
+                limit: int | None = None) -> SessionResult:
+    """Run one practice session.
 
-    for i, a in enumerate(analyses, start=1):
-        show(f"[{i}/{len(analyses)}] Host {a.host_address}")
+    `limit` caps how many findings are covered. A real scan of a domain
+    controller can have fifteen open ports, and sixty questions in one
+    sitting is not practice, it is attrition.
+    """
+    selected = list(analyses)[:limit] if limit else list(analyses)
+    result = SessionResult()
+
+    show("Predict first, then compare. Nothing is penalised — the gap between your "
+         "answer and the analysis is where the learning happens.\n")
+
+    for i, a in enumerate(selected, start=1):
+        show(f"[{i}/{len(selected)}] Host {a.host_address}")
         show(f"  {raw_nmap_line(a)}")
 
-        # Three questions, in the order an analyst actually thinks: what is
-        # it, how bad is it, what do I do. The service and action answers are
-        # recorded but not graded -- there is no single right answer, and
-        # scoring them would make the exercise feel like a quiz.
-        service_guess = ask("  What do you think this service does? ").strip()
-        level_guess = _ask_level(ask, show)
-        action_guess = ask("  What would you check or do first? ").strip()
+        for q in questions_for(a):
+            result.questions_asked += 1
+            if _ask_choice(q, ask, show, shuffle):
+                result.questions_right += 1
 
+        level_guess = _ask_level(ask, show)
         reveal(a, show)
 
         actual = a.risk.level.value
         distance = abs(LEVELS.index(level_guess) - LEVELS.index(actual))
         if distance == 0:
-            show("  Your risk call: exactly right.")
+            show("\n  Your risk call: exactly right.")
             result.exact += 1
         elif distance == 1:
-            show(f"  Your risk call: close (you said {level_guess}).")
+            show(f"\n  Your risk call: close (you said {level_guess}).")
             result.close += 1
         else:
-            show(f"  Your risk call: you said {level_guess}. Compare your reasoning "
+            show(f"\n  Your risk call: you said {level_guess}. Compare your reasoning "
                  f"with the rules above.")
 
         result.total += 1
         result.guesses.append({
             "finding": raw_nmap_line(a),
-            "service_guess": service_guess,
             "level_guess": level_guess,
             "actual": actual,
-            "action_guess": action_guess,
         })
         show("")
 
-    show(f"Session complete: {result.exact}/{result.total} exact, {result.close} close "
-         f"({result.score_percent}% exact).")
+    show(f"Session complete: risk level {result.exact}/{result.total} exact, "
+         f"{result.close} close ({result.score_percent}%). "
+         f"Questions {result.questions_right}/{result.questions_asked} "
+         f"({result.question_percent}%).")
     return result

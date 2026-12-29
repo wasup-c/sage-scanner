@@ -13,7 +13,7 @@ correct -- and then rewritten anyway.
     sage nvd-sync --product VENDOR:PRODUCT      fetch CVEs for one product
     sage db-status                              what the local database holds
     sage analyze FILE [--explain] [--json]      full pipeline on saved Nmap XML
-    sage learn FILE                             predict-then-reveal practice
+    sage learn FILE [--limit N]                 predict-then-reveal practice
 
 --json emits the complete finding schema. That is what makes a future web
 frontend a consumer of this tool rather than a rewrite of it.
@@ -168,7 +168,7 @@ def cmd_learn(args) -> int:
         print("No open ports to practice on.")
         return 0
 
-    run_session(analyses)
+    run_session(analyses, limit=args.limit)
     return 0
 
 
@@ -243,6 +243,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("learn", help="predict-then-reveal practice on a saved scan")
     p.add_argument("file")
+    p.add_argument("--limit", type=int, default=None,
+                   help="practise on at most N findings (a real scan can have many)")
 
     p = sub.add_parser("analyze", help="run the full pipeline on saved Nmap XML")
     p.add_argument("file")
