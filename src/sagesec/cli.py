@@ -12,7 +12,9 @@ correct -- and then rewritten anyway.
     sage nvd-sync --from-scan FILE              fetch CVEs for products in a scan
     sage nvd-sync --product VENDOR:PRODUCT      fetch CVEs for one product
     sage db-status                              what the local database holds
-    sage analyze FILE [--explain] [--json]      full pipeline on saved Nmap XML
+    sage analyze FILE [--save] [--explain] [--json]   full pipeline on saved Nmap XML
+    sage history [--limit N]                    list saved scans
+    sage diff [OLD NEW]                         what changed between two scans
     sage learn FILE [--limit N]                 predict-then-reveal practice
 
 --json emits the complete finding schema. That is what makes a future web
@@ -135,6 +137,11 @@ def cmd_analyze(args) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 1
 
+    if args.save:
+        with VulnStore(args.db) as store:
+            scan_id = store.save_scan(result, analyses)
+        print(f"Saved as scan {scan_id}.", file=sys.stderr)
+
     if args.json:
         out = [{"analysis": a.to_dict(),
                 "explanation": asdict(e) if e is not None else None}
@@ -152,6 +159,76 @@ def cmd_analyze(args) -> int:
               f"{s.highest_risk.value.upper()} ({counts})")
     for a, e in zip(analyses, explanations, strict=True):
         _print_analysis(a, e)
+    return 0
+
+
+def cmd_history(args) -> int:
+    with VulnStore(args.db) as store:
+        records = store.scans(limit=args.limit)
+
+    if not records:
+        print("No saved scans yet. Run: sage analyze FILE --save")
+        return 0
+
+    print(f"{'ID':>4}  {'TARGET':<16} {'FINDINGS':>8}  SAVED")
+    for r in records:
+        print(f"{r.id:>4}  {r.target or '-':<16} {r.finding_count:>8}  {r.saved_at}")
+    return 0
+
+
+def cmd_diff(args) -> int:
+    from .history import ScanNotFoundError, diff_scans, latest_two
+
+    with VulnStore(args.db) as store:
+        if args.old is None or args.new is None:
+            # Default to "what changed since last time", the question a
+            # defender actually asks.
+            pair = latest_two(store)
+            if pair is None:
+                print("Need at least two saved scans to compare.", file=sys.stderr)
+                return 1
+            old_id, new_id = pair
+        else:
+            old_id, new_id = args.old, args.new
+
+        try:
+            d = diff_scans(store, old_id, new_id)
+        except ScanNotFoundError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+
+    # Both ids in the header: a diff run backwards reports opens as closes,
+    # and the reader should be able to tell which direction this is.
+    print(f"Comparing scan {d.old.id} ({d.old.saved_at}) -> scan {d.new.id} "
+          f"({d.new.saved_at})\n")
+
+    if d.is_empty:
+        print("No changes.")
+        return 0
+
+    if d.opened:
+        print("NEWLY EXPOSED")
+        for f in d.opened:
+            kev = f"  [{f.kev_count} actively exploited]" if f.kev_count else ""
+            print(f"  + {f.host}  {f.label}  -> {f.risk_level.upper()}{kev}")
+        print()
+
+    if d.closed:
+        print("NO LONGER EXPOSED")
+        for f in d.closed:
+            print(f"  - {f.host}  {f.label}")
+        print()
+
+    if d.changed:
+        print("CHANGED")
+        for c in d.changed:
+            print(f"  ~ {c.after.host}  {c.after.port}/{c.after.protocol}  "
+                  f"{c.description}")
+        print()
+
+    # Surfaced separately because it is the part that needs acting on today.
+    if d.risk_increases:
+        print(f"{len(d.risk_increases)} finding(s) got worse since the baseline.")
     return 0
 
 
@@ -248,9 +325,18 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("analyze", help="run the full pipeline on saved Nmap XML")
     p.add_argument("file")
+    p.add_argument("--save", action="store_true",
+                   help="record this scan in the local history for later diffing")
     p.add_argument("--explain", action="store_true",
                    help="add AI explanations (requires: pip install -e '.[llm]')")
     p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("history", help="list saved scans")
+    p.add_argument("--limit", type=int, default=20)
+
+    p = sub.add_parser("diff", help="show what changed between two saved scans")
+    p.add_argument("old", nargs="?", type=int, default=None)
+    p.add_argument("new", nargs="?", type=int, default=None)
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s",
@@ -299,6 +385,12 @@ def main(argv: list[str] | None = None) -> int:
 
         elif args.command == "learn":
             return cmd_learn(args)
+
+        elif args.command == "history":
+            return cmd_history(args)
+
+        elif args.command == "diff":
+            return cmd_diff(args)
 
     except BrokenPipeError:
         # The reader closed the pipe before we finished writing, e.g.

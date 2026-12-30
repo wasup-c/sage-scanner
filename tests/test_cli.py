@@ -84,6 +84,72 @@ def test_analyze_notes_reach_the_user(tmp_path, capsys):
     assert "note:" in capsys.readouterr().out
 
 
+def test_analyze_save_then_history_and_diff(tmp_path, capsys):
+    """The whole Phase C flow through the CLI."""
+    db = seeded_db(tmp_path)
+
+    main(["--db", db, "analyze", str(FIXTURES / "sample_scan.xml"), "--save"])
+    main(["--db", db, "analyze", str(FIXTURES / "sample_scan_later.xml"), "--save"])
+    capsys.readouterr()
+
+    main(["--db", db, "history"])
+    out = capsys.readouterr().out
+    assert "10.10.10.30" in out
+    assert out.count("10.10.10.30") == 2
+
+    # No arguments: default to the two most recent.
+    main(["--db", db, "diff"])
+    out = capsys.readouterr().out
+    assert "NEWLY EXPOSED" in out and "23/tcp telnet" in out
+    assert "NO LONGER EXPOSED" in out and "3306/tcp" in out
+    assert "CHANGED" in out and "2.4.52 -> 2.4.58" in out
+    assert "22/tcp" not in out               # unchanged ports stay quiet
+
+
+def test_diff_header_names_both_scans(tmp_path, capsys):
+    """A diff run backwards reports opens as closes, so the direction has to
+    be visible."""
+    db = seeded_db(tmp_path)
+    main(["--db", db, "analyze", str(FIXTURES / "sample_scan.xml"), "--save"])
+    main(["--db", db, "analyze", str(FIXTURES / "sample_scan_later.xml"), "--save"])
+    capsys.readouterr()
+
+    main(["--db", db, "diff", "1", "2"])
+    assert "scan 1" in capsys.readouterr().out
+
+
+def test_history_with_nothing_saved(tmp_path, capsys):
+    main(["--db", seeded_db(tmp_path), "history"])
+    assert "No saved scans yet" in capsys.readouterr().out
+
+
+def test_diff_needs_two_scans(tmp_path, capsys):
+    db = seeded_db(tmp_path)
+    main(["--db", db, "analyze", str(FIXTURES / "sample_scan.xml"), "--save"])
+    capsys.readouterr()
+
+    assert main(["--db", db, "diff"]) == 1
+    assert "at least two saved scans" in capsys.readouterr().err
+
+
+def test_diff_unknown_scan_fails_cleanly(tmp_path, capsys):
+    db = seeded_db(tmp_path)
+    main(["--db", db, "analyze", str(FIXTURES / "sample_scan.xml"), "--save"])
+    capsys.readouterr()
+
+    assert main(["--db", db, "diff", "1", "99"]) == 1
+    assert "no scan with id 99" in capsys.readouterr().err
+
+
+def test_analyze_without_save_records_nothing(tmp_path, capsys):
+    db = seeded_db(tmp_path)
+    main(["--db", db, "analyze", str(FIXTURES / "sample_scan.xml")])
+    capsys.readouterr()
+
+    main(["--db", db, "history"])
+    assert "No saved scans yet" in capsys.readouterr().out
+
+
 def test_db_status(tmp_path, capsys):
     main(["--db", seeded_db(tmp_path), "db-status"])
     out = capsys.readouterr().out
