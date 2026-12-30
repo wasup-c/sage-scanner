@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any
 
-SCHEMA_VERSION = "0.2.0"
+SCHEMA_VERSION = "0.3.0"
 
 
 class ConfidenceTier(str, Enum):
@@ -265,3 +265,111 @@ class FindingAnalysis:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+# ---------------------------------------------------------------------------
+# Scan history (added in schema 0.3.0)
+#
+# A stored finding is a SUMMARY, not a full FindingAnalysis. Keeping every
+# CVE match for every scan would multiply the database by the match count
+# (one Apache port produced 87), and a diff only needs to answer: what is
+# listening, what version, and how bad did we call it.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StoredFinding:
+    """One open port as it looked in one scan."""
+
+    host: str
+    port: int
+    protocol: str
+    state: str
+    service_name: str | None
+    product: str | None
+    version: str | None
+    risk_level: str
+    match_count: int
+    kev_count: int
+
+    @property
+    def key(self) -> tuple[str, int, str]:
+        """What makes two findings "the same thing" across scans.
+
+        Host + port + protocol, deliberately NOT the service. If telnet is
+        replaced by SSH on port 23, that is a CHANGE worth seeing, not a
+        close plus an open. If SSH moves from 22 to 2222, that IS a close
+        plus an open, because the exposure moved.
+        """
+        return (self.host, self.port, self.protocol)
+
+    @property
+    def label(self) -> str:
+        detail = " ".join(p for p in (self.product, self.version) if p)
+        return f"{self.port}/{self.protocol} {self.service_name or 'unknown'} {detail}".strip()
+
+
+@dataclass(frozen=True)
+class ScanRecord:
+    """Metadata for one saved scan."""
+
+    id: int
+    started: str | None
+    finished: str | None
+    target: str | None
+    args: str | None
+    schema_version: str
+    saved_at: str
+    host_count: int = 0
+    finding_count: int = 0
+
+
+@dataclass(frozen=True)
+class FindingChange:
+    """The same port, seen twice, differing in some way."""
+
+    before: StoredFinding
+    after: StoredFinding
+    kinds: tuple[str, ...]      # "version", "risk", "service", "state"
+
+    @property
+    def description(self) -> str:
+        parts = []
+        if "service" in self.kinds:
+            parts.append(f"service {self.before.service_name} -> {self.after.service_name}")
+        if "version" in self.kinds:
+            parts.append(f"version {self.before.version or '?'} -> "
+                         f"{self.after.version or '?'}")
+        if "risk" in self.kinds:
+            parts.append(f"risk {self.before.risk_level.upper()} -> "
+                         f"{self.after.risk_level.upper()}")
+        if "state" in self.kinds:
+            parts.append(f"state {self.before.state} -> {self.after.state}")
+        return "; ".join(parts)
+
+
+@dataclass(frozen=True)
+class ScanDiff:
+    old: ScanRecord
+    new: ScanRecord
+    opened: tuple[StoredFinding, ...]
+    closed: tuple[StoredFinding, ...]
+    changed: tuple[FindingChange, ...]
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.opened or self.closed or self.changed)
+
+    @property
+    def risk_increases(self) -> tuple[FindingChange, ...]:
+        """Changes where the risk level went UP.
+
+        The subset a defender actually needs to look at first -- a port that
+        got safer is good news that can wait.
+        """
+        order = [lvl.value for lvl in RiskLevel]
+        return tuple(
+            c for c in self.changed
+            if "risk" in c.kinds
+            and order.index(c.after.risk_level) > order.index(c.before.risk_level)
+        )

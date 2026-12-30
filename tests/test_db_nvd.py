@@ -79,7 +79,8 @@ def test_negated_nodes_are_skipped():
 # --- storage --------------------------------------------------------------
 
 def test_store_round_trip(store):
-    assert store.counts() == {"cves": 4, "cpe_rules": 4, "kev": 1}
+    assert store.counts() == {"cves": 4, "cpe_rules": 4, "kev": 1,
+                              "scans": 0, "scan_findings": 0}
     assert len(store.rules_for("openbsd", "openssh")) == 2
     assert store.get_cve("CVE-2022-22720").cvss.severity == "CRITICAL"
     assert store.in_kev("CVE-2021-41773")

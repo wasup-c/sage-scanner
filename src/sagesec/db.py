@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Self
 
 from .kev import KEVCatalog
-from .models import CVSS, CPEMatchRule, CVERecord
+from .models import CVSS, CPEMatchRule, CVERecord, ScanRecord, StoredFinding
 
 DEFAULT_DB_PATH = Path("data/sage.db")
 
@@ -73,6 +73,34 @@ CREATE TABLE IF NOT EXISTS kev (
     required_action  TEXT,
     ransomware_use   TEXT
 );
+
+CREATE TABLE IF NOT EXISTS scans (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    started         TEXT,
+    finished        TEXT,
+    target          TEXT,
+    args            TEXT,
+    schema_version  TEXT NOT NULL,
+    saved_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scan_findings (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    scan_id       INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+    host          TEXT NOT NULL,
+    port          INTEGER NOT NULL,
+    protocol      TEXT NOT NULL,
+    state         TEXT NOT NULL,
+    service_name  TEXT,
+    product       TEXT,
+    version       TEXT,
+    risk_level    TEXT NOT NULL,
+    match_count   INTEGER NOT NULL DEFAULT 0,
+    kev_count     INTEGER NOT NULL DEFAULT 0
+);
+
+-- A diff loads every finding for one scan, keyed by host and port.
+CREATE INDEX IF NOT EXISTS idx_findings_scan ON scan_findings(scan_id, host, port);
 
 CREATE TABLE IF NOT EXISTS meta (
     key    TEXT PRIMARY KEY,
@@ -161,6 +189,93 @@ class VulnStore:
         self.set_meta("kev_loaded_at", _now())
         return len(catalog)
 
+    def save_scan(self, result, analyses) -> int:
+        """Record one scan and its analyzed findings. Returns the scan id.
+
+        Stores a SUMMARY per finding, not the full analysis. Keeping every
+        CVE match per scan would multiply the database by the match count --
+        one Apache port produced 87 -- and a diff only needs to know what
+        was listening, at what version, and how bad we called it.
+
+        The scan row and its findings are written in one transaction, so a
+        crash can never leave a scan with half its findings.
+        """
+        target = result.hosts[0].address if result.hosts else None
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO scans (started, finished, target, args, schema_version, "
+                "saved_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (str(result.started) if result.started else None,
+                 str(result.finished) if result.finished else None,
+                 target, result.args, result.schema_version, _now()),
+            )
+            scan_id = cur.lastrowid
+            self.conn.executemany(
+                """INSERT INTO scan_findings (scan_id, host, port, protocol, state,
+                     service_name, product, version, risk_level, match_count, kev_count)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        scan_id, a.host_address, a.finding.port, a.finding.protocol,
+                        a.finding.state,
+                        a.finding.service.name if a.finding.service else None,
+                        a.finding.service.product if a.finding.service else None,
+                        a.finding.service.version if a.finding.service else None,
+                        a.risk.level.value,
+                        len(a.matches),
+                        sum(1 for m in a.matches if m.in_kev),
+                    )
+                    for a in analyses
+                ],
+            )
+        return scan_id
+
+    def scans(self, limit: int = 20) -> list[ScanRecord]:
+        """Most recent scans first, with per-scan counts.
+
+        The counts come from a LEFT JOIN so a scan that found nothing still
+        appears -- "we looked and saw nothing" is a result worth keeping.
+        """
+        rows = self.conn.execute(
+            """SELECT s.*,
+                      COUNT(DISTINCT f.host) AS host_count,
+                      COUNT(f.id)            AS finding_count
+               FROM scans s
+               LEFT JOIN scan_findings f ON f.scan_id = s.id
+               GROUP BY s.id
+               ORDER BY s.id DESC
+               LIMIT ?""",
+            (limit,),
+        ).fetchall()
+        return [
+            ScanRecord(
+                id=r["id"], started=r["started"], finished=r["finished"],
+                target=r["target"], args=r["args"],
+                schema_version=r["schema_version"], saved_at=r["saved_at"],
+                host_count=r["host_count"], finding_count=r["finding_count"],
+            )
+            for r in rows
+        ]
+
+    def get_scan(self, scan_id: int) -> ScanRecord | None:
+        matches = [s for s in self.scans(limit=10_000) if s.id == scan_id]
+        return matches[0] if matches else None
+
+    def findings_for_scan(self, scan_id: int) -> list[StoredFinding]:
+        rows = self.conn.execute(
+            "SELECT * FROM scan_findings WHERE scan_id = ? ORDER BY host, port",
+            (scan_id,),
+        ).fetchall()
+        return [
+            StoredFinding(
+                host=r["host"], port=r["port"], protocol=r["protocol"], state=r["state"],
+                service_name=r["service_name"], product=r["product"], version=r["version"],
+                risk_level=r["risk_level"], match_count=r["match_count"],
+                kev_count=r["kev_count"],
+            )
+            for r in rows
+        ]
+
     def set_meta(self, key: str, value: str) -> None:
         """Bookkeeping: when KEV was loaded, when each product was synced.
 
@@ -223,7 +338,7 @@ class VulnStore:
         # for table or column names -- only for values.
         return {
             table: self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in ("cves", "cpe_rules", "kev")
+            for table in ("cves", "cpe_rules", "kev", "scans", "scan_findings")
         }
 
 
