@@ -13,6 +13,16 @@ import json
 from pathlib import Path
 
 import pytest
+
+# The HTTP API is an optional extra, exactly like the LLM layer: the core
+# tool must install and run without it. So this module SKIPS when fastapi is
+# missing rather than failing collection -- an absent optional dependency is
+# a configuration state, not a broken build.
+#
+# CI installs ".[dev,api]" so these do run there. If they ever start
+# skipping in CI, that is a real signal: the extra stopped being installed.
+pytest.importorskip("fastapi", reason="install the [api] extra: pip install -e '.[api]'")
+
 from fastapi.testclient import TestClient
 
 from sagesec.analysis import analyze_scan
