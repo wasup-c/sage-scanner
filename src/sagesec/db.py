@@ -96,7 +96,10 @@ CREATE TABLE IF NOT EXISTS scan_findings (
     version       TEXT,
     risk_level    TEXT NOT NULL,
     match_count   INTEGER NOT NULL DEFAULT 0,
-    kev_count     INTEGER NOT NULL DEFAULT 0
+    kev_count     INTEGER NOT NULL DEFAULT 0,
+    confirmed_count INTEGER NOT NULL DEFAULT 0,
+    probable_count  INTEGER NOT NULL DEFAULT 0,
+    possible_count  INTEGER NOT NULL DEFAULT 0
 );
 
 -- A diff loads every finding for one scan, keyed by host and port.
@@ -110,17 +113,64 @@ CREATE TABLE IF NOT EXISTS meta (
 
 
 class VulnStore:
-    def __init__(self, path: str | Path = DEFAULT_DB_PATH):
+    def __init__(self, path: str | Path = DEFAULT_DB_PATH, *, cross_thread: bool = False):
+        """Open a store.
+
+        cross_thread=True lifts sqlite3's "same thread only" guard. Pass it
+        ONLY where one connection is used by one request at a time and the
+        threads involved never touch it concurrently.
+
+        The guard exists because a connection shared by two threads running
+        at once can corrupt its own state. It is a Python-level check, not a
+        SQLite requirement: SQLite itself is built in serialized mode here
+        (sqlite3.threadsafety == 3), so sequential use from different threads
+        is safe.
+
+        The web API needs this because FastAPI runs a sync dependency and a
+        sync endpoint in SEPARATE threadpool workers. "One connection per
+        request" is still true there -- the connection is just created in one
+        worker and used in another, one after the other, never at the same
+        time. See api.get_store().
+
+        Everything else (CLI, tests) leaves this False and keeps the guard.
+        """
         # ":memory:" gives a throwaway database that never touches disk.
         # Every test uses it, which is why the suite is fast and leaves no files.
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(path))
+        self.conn = sqlite3.connect(str(path), check_same_thread=not cross_thread)
         # Rows become dict-like, so queries read r["cve_id"] not r[0].
         self.conn.row_factory = sqlite3.Row
         # SQLite disables foreign keys by default, per connection.
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Add columns that newer versions expect to an older database.
+
+        CREATE TABLE IF NOT EXISTS silently does nothing when the table
+        already exists, so a schema change alone would leave existing
+        databases missing the new columns and every read would raise.
+
+        ALTER TABLE ADD COLUMN with a default is the one schema change SQLite
+        does cheaply and safely, and it is the only kind used here. Anything
+        more involved (renaming, dropping, changing a type) needs a
+        create-copy-swap and belongs in a real migration tool, not a
+        constructor.
+        """
+        for table, column, ddl in (
+            ("scan_findings", "confirmed_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("scan_findings", "probable_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("scan_findings", "possible_count", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            existing = {r["name"] for r in
+                        self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if column not in existing:
+                with self.conn:
+                    # Table and column names are from this fixed tuple, never
+                    # from input -- placeholders cannot be used for them.
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
     def close(self) -> None:
         self.conn.close()
@@ -212,8 +262,9 @@ class VulnStore:
             scan_id = cur.lastrowid
             self.conn.executemany(
                 """INSERT INTO scan_findings (scan_id, host, port, protocol, state,
-                     service_name, product, version, risk_level, match_count, kev_count)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     service_name, product, version, risk_level, match_count, kev_count,
+                     confirmed_count, probable_count, possible_count)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
                     (
                         scan_id, a.host_address, a.finding.port, a.finding.protocol,
@@ -224,6 +275,9 @@ class VulnStore:
                         a.risk.level.value,
                         len(a.matches),
                         sum(1 for m in a.matches if m.in_kev),
+                        sum(1 for m in a.matches if m.tier.value == "confirmed"),
+                        sum(1 for m in a.matches if m.tier.value == "probable"),
+                        sum(1 for m in a.matches if m.tier.value == "possible"),
                     )
                     for a in analyses
                 ],
@@ -272,6 +326,9 @@ class VulnStore:
                 service_name=r["service_name"], product=r["product"], version=r["version"],
                 risk_level=r["risk_level"], match_count=r["match_count"],
                 kev_count=r["kev_count"],
+                confirmed_count=r["confirmed_count"],
+                probable_count=r["probable_count"],
+                possible_count=r["possible_count"],
             )
             for r in rows
         ]

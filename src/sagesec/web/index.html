@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SAGE — Security Analysis with Grounded Explanations</title>
+<!--
+  No build step, no framework, no dependencies. One file, served by
+  sagesec.api over localhost.
+
+  THE ONE RULE THIS FILE IS BUILT AROUND
+  ======================================
+  Scan data is attacker-controlled. The product, version and service
+  strings came from a banner written by the host we scanned, and a host
+  that is already compromised can put anything in one.
+
+  So every value that came from the API reaches the page through
+  textContent, never innerHTML. textContent assigns a string to a text
+  node; the browser never parses it as markup, so <script> stays five
+  characters and an angle bracket. There is no sanitiser here and no
+  escaping function, because there is nothing to sanitise: the data never
+  enters a parsing context in the first place.
+
+  Containers are cleared with replaceChildren(), not innerHTML = "", so
+  the string "innerHTML" appears nowhere in this file. tests/test_web.py
+  asserts that, which turns the rule into something CI can enforce.
+-->
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --line: #30363d;
+    --fg: #e6edf3; --dim: #8b949e; --accent: #58a6ff;
+    --critical: #f85149; --high: #ff8c42; --medium: #e3b341;
+    --low: #3fb950; --info: #8b949e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  header {
+    padding: 14px 20px; border-bottom: 1px solid var(--line);
+    display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap;
+  }
+  header h1 { margin: 0; font-size: 17px; letter-spacing: .04em; }
+  header h1 span { color: var(--accent); }
+  header .tag { color: var(--dim); font-size: 12px; }
+  #dbstatus { margin-left: auto; color: var(--dim); font-size: 12px; }
+  main { display: grid; grid-template-columns: 260px 1fr; min-height: calc(100vh - 53px); }
+  #scans { border-right: 1px solid var(--line); padding: 12px; }
+  #scans h2, #detail h2 {
+    margin: 0 0 10px; font-size: 11px; text-transform: uppercase;
+    letter-spacing: .09em; color: var(--dim); font-weight: 600;
+  }
+  .scan {
+    display: block; width: 100%; text-align: left; cursor: pointer;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+    color: var(--fg); padding: 9px 11px; margin-bottom: 7px; font: inherit;
+  }
+  .scan:hover { border-color: var(--accent); }
+  .scan[aria-current="true"] { border-color: var(--accent); background: #1c2c44; }
+  .scan .when { font-size: 12px; }
+  .scan .meta { font-size: 11px; color: var(--dim); margin-top: 3px; }
+  #detail { padding: 16px 20px; overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th {
+    text-align: left; font-size: 11px; text-transform: uppercase;
+    letter-spacing: .07em; color: var(--dim); font-weight: 600;
+    padding: 0 12px 7px 0; border-bottom: 1px solid var(--line);
+  }
+  td { padding: 9px 12px 9px 0; border-bottom: 1px solid #21262d; vertical-align: top; }
+  .badge {
+    display: inline-block; padding: 1px 8px; border-radius: 10px;
+    font-size: 11px; font-weight: 600; letter-spacing: .03em;
+  }
+  .risk-critical { background: #4d1a17; color: var(--critical); }
+  .risk-high     { background: #4a2a14; color: var(--high); }
+  .risk-medium   { background: #46380f; color: var(--medium); }
+  .risk-low      { background: #11301c; color: var(--low); }
+  .risk-info     { background: #22272e; color: var(--info); }
+  .tiers { font-size: 11px; color: var(--dim); }
+  .tiers b { font-weight: 600; }
+  .t-confirmed { color: var(--critical); }
+  .t-probable  { color: var(--medium); }
+  .t-possible  { color: var(--dim); }
+  .kev { color: var(--critical); font-size: 11px; font-weight: 600; }
+  .banner {
+    display: block; max-width: 44ch; overflow-wrap: anywhere;
+    color: var(--dim); font-size: 12px;
+  }
+  .note {
+    margin: 18px 0 0; padding: 11px 13px; background: var(--panel);
+    border: 1px solid var(--line); border-left: 3px solid var(--accent);
+    border-radius: 0 6px 6px 0; font-size: 12px; color: var(--dim);
+  }
+  .note b { color: var(--fg); }
+  .empty { color: var(--dim); padding: 20px 0; }
+  .diff h3 { font-size: 12px; margin: 16px 0 6px; letter-spacing: .04em; }
+  .diff ul { margin: 0; padding-left: 20px; font-size: 13px; }
+  .diff li { margin-bottom: 3px; }
+  .opened  { color: var(--high); }
+  .closed  { color: var(--low); }
+  .changed { color: var(--accent); }
+</style>
+
+<header>
+  <h1>SAGE<span>.</span></h1>
+  <span class="tag">Security Analysis with Grounded Explanations</span>
+  <span id="dbstatus">loading&hellip;</span>
+</header>
+
+<main>
+  <nav id="scans"><h2>Scans</h2><div id="scanlist"></div></nav>
+  <section id="detail"><h2>Findings</h2><div id="body" class="empty">Select a scan.</div></section>
+</main>
+
+<script>
+"use strict";
+
+// --- the only two ways anything reaches the page ------------------------
+// el() builds an element and fills it with textContent. There is no
+// variant that takes markup, which is what makes the rule hold: a
+// future edit cannot accidentally interpolate a banner into HTML,
+// because no function here accepts HTML.
+function el(tag, text, cls) {
+  const n = document.createElement(tag);
+  if (text !== undefined && text !== null) n.textContent = String(text);
+  if (cls) n.className = cls;
+  return n;
+}
+function fill(node, ...children) {       // replaceChildren, never innerHTML
+  node.replaceChildren(...children);
+  return node;
+}
+
+const api = (path) => fetch(path).then((r) => {
+  if (!r.ok) throw new Error(path + " returned " + r.status);
+  return r.json();
+});
+
+const $ = (id) => document.getElementById(id);
+let currentScan = null;
+
+// --- database status ----------------------------------------------------
+api("/api/db-status").then((d) => {
+  const c = d.counts;                       // {cves, cpe_rules, kev, scans, scan_findings}
+  $("dbstatus").textContent =
+    c.cves.toLocaleString() + " CVEs \u00b7 " +
+    c.cpe_rules.toLocaleString() + " rules \u00b7 " +
+    c.kev.toLocaleString() + " KEV";
+}).catch(() => { $("dbstatus").textContent = "database unavailable"; });
+
+// --- scan list ----------------------------------------------------------
+function renderScans(scans) {
+  const list = $("scanlist");
+  if (!scans.length) return fill(list, el("p", "No saved scans yet. Run: sage analyze <file> --save", "empty"));
+  fill(list, ...scans.map((s) => {
+    const b = el("button", null, "scan");
+    b.type = "button";
+    b.dataset.id = s.id;
+    b.append(
+      el("div", new Date(s.saved_at).toLocaleString(), "when"),
+      el("div", "#" + s.id + " \u00b7 " + s.host_count + " host(s) \u00b7 " + s.finding_count + " open", "meta")
+    );
+    b.addEventListener("click", () => selectScan(s.id));
+    return b;
+  }));
+}
+
+function selectScan(id) {
+  currentScan = id;
+  for (const b of document.querySelectorAll(".scan"))
+    b.setAttribute("aria-current", String(Number(b.dataset.id) === id));
+  api("/api/scans/" + id + "/findings")
+    .then((d) => renderFindings(d.findings))
+    .catch(showError);
+}
+
+// --- findings -----------------------------------------------------------
+const RISK_ORDER = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+
+function tierCell(f) {
+  const span = el("span", null, "tiers");
+  const parts = [
+    ["confirmed", f.confirmed_count, "t-confirmed"],
+    ["probable", f.probable_count, "t-probable"],
+    ["possible", f.possible_count, "t-possible"],
+  ].filter(([, n]) => n > 0);
+  if (!parts.length) return el("span", f.match_count ? f.match_count + " matches" : "\u2014", "tiers");
+  parts.forEach(([name, n, cls], i) => {
+    if (i) span.append(el("span", " \u00b7 "));
+    span.append(el("b", n, cls), el("span", " " + name));
+  });
+  return span;
+}
+
+function renderFindings(findings) {
+  const body = $("body");
+  if (!findings.length) return fill(body, el("p", "No open ports recorded in this scan.", "empty"));
+
+  findings = findings.slice().sort((a, b) =>
+    (RISK_ORDER[a.risk_level] ?? 9) - (RISK_ORDER[b.risk_level] ?? 9) || a.port - b.port);
+
+  const table = el("table");
+  const head = el("tr");
+  for (const h of ["Risk", "Host", "Port", "Service", "Reported as", "Confidence"])
+    head.append(el("th", h));
+  table.append(fill(el("thead"), head));
+
+  const tbody = el("tbody");
+  for (const f of findings) {
+    const tr = el("tr");
+
+    const risk = el("td");
+    risk.append(el("span", f.risk_level.toUpperCase(), "badge risk-" + f.risk_level));
+    if (f.kev_count > 0) risk.append(el("div", f.kev_count + " actively exploited", "kev"));
+    tr.append(risk);
+
+    tr.append(el("td", f.host, "mono"));
+    tr.append(el("td", f.port + "/" + f.protocol, "mono"));
+    tr.append(el("td", f.service_name || "\u2014"));
+
+    // The untrusted cell. product and version are copied from the
+    // banner the scanned host sent us. textContent is the whole defence.
+    const reported = el("td");
+    reported.append(el("span", [f.product, f.version].filter(Boolean).join(" ") || "\u2014", "banner mono"));
+    tr.append(reported);
+
+    tr.append(fill(el("td"), tierCell(f)));
+    tbody.append(tr);
+  }
+  table.append(tbody);
+
+  const note = el("p", null, "note");
+  note.append(
+    el("b", "Everything in this table was decided before the page loaded. "),
+    el("span", "Risk comes from the rule table in risk.py, confidence from version "),
+    el("span", "comparison in matcher.py, and \u201creported as\u201d is the raw banner text the "),
+    el("span", "host sent \u2014 rendered as text, never as markup.")
+  );
+
+  fill(body, table, note);
+  loadDiff();
+}
+
+// --- diff against the previous scan ------------------------------------
+// opened/closed are finding objects and changed are {description, kinds,
+// before, after} objects -- the API hands over structured data and leaves
+// the wording to whoever is displaying it. These two turn them into a line.
+function openedClosedLine(f) {
+  return f.label || (f.port + "/" + f.protocol + " " + (f.service_name || ""));
+}
+function changedLine(c) {
+  return c.port + "/" + c.protocol + "  " + c.description;
+}
+
+function loadDiff() {
+  api("/api/diff").then((d) => {
+    // Only annotate the scan the diff is actually about.
+    if (d.new.id !== currentScan) return;
+
+    const box = el("div", null, "diff");
+    box.append(el("h3", "Changes since scan #" + d.old.id));
+
+    if (d.is_empty) {
+      box.append(el("p", "Nothing changed between these two scans.", "empty"));
+      return void $("body").append(box);
+    }
+
+    const groups = [
+      ["opened", d.opened.map(openedClosedLine), "opened"],
+      ["closed", d.closed.map(openedClosedLine), "closed"],
+      ["changed", d.changed.map(changedLine), "changed"],
+    ];
+    for (const [label, lines, cls] of groups) {
+      if (!lines.length) continue;
+      box.append(el("h3", label.toUpperCase(), cls));
+      const ul = el("ul");
+      for (const line of lines) ul.append(el("li", line, cls));
+      box.append(ul);
+    }
+    if (d.risk_increase_count > 0)
+      box.append(el("p", d.risk_increase_count + " finding(s) got riskier.", "kev"));
+
+    $("body").append(box);
+  }).catch((err) => {
+    // A 404 here is normal: /api/diff needs two saved scans. Anything else
+    // is a real failure and saying so beats an empty space -- a silent
+    // catch is how the shape mismatch above stayed invisible.
+    if (!String(err.message || err).includes("404"))
+      $("body").append(el("p", "Could not load the diff: " + err.message, "empty"));
+  });
+}
+
+function showError(err) {
+  fill($("body"), el("p", String(err.message || err), "empty"));
+}
+
+api("/api/scans").then((d) => {
+  renderScans(d.scans);
+  if (d.scans.length) selectScan(d.scans[0].id);
+}).catch(showError);
+</script>

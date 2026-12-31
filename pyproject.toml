@@ -26,6 +26,13 @@ sage-serve = "sagesec.api:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# The dashboard is a data file, not a module, so setuptools will not ship it
+# unless it is named here. Without this, `pip install sagesec` gives you an
+# API that serves a 404 at "/" -- and it works fine from a git checkout, so
+# the bug only appears for people who install the package properly.
+[tool.setuptools.package-data]
+sagesec = ["web/*.html", "web/*.css", "web/*.js"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

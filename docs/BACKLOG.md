@@ -227,3 +227,26 @@ solve the backport problem.
 
 Changes the threat model substantially (SAGE would hold credentials), so it
 needs its own design pass and a THREAT_MODEL.md revision before any code.
+
+---
+
+## Run the dashboard's XSS test in CI, in a real DOM
+
+**Status:** open · **Raised:** 2026-12 · **Priority:** medium
+
+`tests/test_web.py` enforces the no-markup rule *statically*: it asserts
+`innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval` and
+`new Function` appear nowhere in `index.html`. That is cheap, runs in the
+existing Python CI, and catches the realistic regression (someone reaching
+for `innerHTML` during a refactor).
+
+What it does not do is prove the page is actually safe when loaded. That was
+verified once by hand with jsdom — feeding `<script>alert(1)</script>` as a
+product string and `"><img src=x onerror=alert(2)>` as a version through a
+stubbed `fetch`, then asserting no `alert` fired, no `<script>` or `<img>`
+element existed, and the hostile cell was a single text node (`nodeType 3`).
+
+Making that part of CI means a Node toolchain and a jsdom dependency in a
+project that is otherwise pure Python, and a second `setup-node` job. Worth
+doing if the dashboard grows past one file; over-engineering while it is
+still 270 lines guarded by a static test.

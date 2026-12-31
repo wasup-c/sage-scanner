@@ -67,8 +67,21 @@ def db_path() -> str:
 
 
 def get_store() -> Iterator[VulnStore]:
-    """One connection per request, closed when the request ends."""
-    store = VulnStore(db_path())
+    """One connection per request, closed when the request ends.
+
+    cross_thread=True is required and is not a shortcut. FastAPI runs a sync
+    dependency and a sync endpoint through run_in_threadpool SEPARATELY, and
+    anyio does not promise the same worker for both. Under concurrent
+    requests -- which is simply what a browser does, firing off several at
+    once -- the connection is opened in one worker and used in another, and
+    sqlite3's same-thread guard raises ProgrammingError on roughly half of
+    them.
+
+    Each request still gets its own connection and closes it, so no two
+    threads ever use one connection at the same time, which is the property
+    the guard is really protecting.
+    """
+    store = VulnStore(db_path(), cross_thread=True)
     try:
         yield store
     finally:
@@ -113,6 +126,9 @@ def _finding_dict(f) -> dict:
         "risk_level": f.risk_level,
         "match_count": f.match_count,
         "kev_count": f.kev_count,
+        "confirmed_count": f.confirmed_count,
+        "probable_count": f.probable_count,
+        "possible_count": f.possible_count,
         "label": f.label,
     }
 

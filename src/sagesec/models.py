@@ -291,6 +291,12 @@ class StoredFinding:
     risk_level: str
     match_count: int
     kev_count: int
+    # Tier breakdown. The confidence tier is the project's whole point, so a
+    # stored finding that loses it would make the dashboard less honest than
+    # the CLI. Three integers is a cheap price for keeping them in step.
+    confirmed_count: int = 0
+    probable_count: int = 0
+    possible_count: int = 0
 
     @property
     def key(self) -> tuple[str, int, str]:
